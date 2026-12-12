@@ -33,23 +33,41 @@ def probe(config, chain, rpc, params):
     budget = Budget(options["time_budget_seconds"], options["max_requests"])
     supplied = txhash(params["hash"]) if params.get("hash") else None
     endpoints = []
+    heights = {}
     for name, _ in rpc.clients:
+        health, height = measure(lambda: rpc.optional_request("eth_blockNumber", [], budget, rpc_name=name), hex_quantity)
+        heights[name] = height
+        endpoints.append({"rpc_name": name, "health": health, "sample_hash": supplied, "tracers": {}})
+
+    sample_hash, sample_source = supplied, "provided" if supplied else None
+    if sample_hash is None:
+        def find_sample(name, height):
+            for number in range(int(height, 16), max(-1, int(height, 16) - 5), -1):
+                block = rpc.optional_request("eth_getBlockByNumber", [hex(number), False], budget, rpc_name=name)
+                if block.get("transactions"):
+                    return txhash(block["transactions"][0])
+            return None
+
+        for row in endpoints:
+            name = row["rpc_name"]
+            height = heights[name]
+            if height is None:
+                continue
+            status, sample_hash = measure(lambda: find_sample(name, height))
+            if sample_hash is not None:
+                sample_source = name
+                break
+            row["sample_status"] = (status if status["status"] != "available"
+                                    else {"status": "not_tested", "reason": "No mined sample found within five blocks"})
+
+    for row in endpoints:
+        name = row["rpc_name"]
         def request(method, args): return rpc.optional_request(method, args, budget, rpc_name=name)
-        health, height = measure(lambda: request("eth_blockNumber", []), hex_quantity)
-        row = {"rpc_name": name, "health": health, "sample_hash": supplied, "tracers": {}}
-        if height is None:
+        if heights[name] is None:
             row["tracers"] = {k:{"status": "not_tested", "reason": "RPC health check failed"} for k in ("callTracer", "prestateTracer_diff", "debug_traceCall")}
-            endpoints.append(row); continue
-        if not row["sample_hash"]:
-            def sample():
-                for number in range(int(height,16), max(-1,int(height,16)-5), -1):
-                    block = request("eth_getBlockByNumber", [hex(number), False])
-                    if block.get("transactions"): return txhash(block["transactions"][0])
-                return None
-            sample_status, row["sample_hash"] = measure(sample)
-            if row["sample_hash"] is None:
-                row["sample_status"] = sample_status if sample_status["status"] != "available" else {"status":"not_tested", "reason":"No mined sample found within five blocks"}
-        if row["sample_hash"]:
+            continue
+        if sample_hash:
+            row.update(sample_hash=sample_hash, sample_source=sample_source)
             row["tracers"]["callTracer"], _ = measure(lambda: request("debug_traceTransaction", [row["sample_hash"], {"tracer":"callTracer", "timeout":"5s"}]),
                 lambda value:isinstance(value,dict) and ("type" in value or "calls" in value))
             row["tracers"]["prestateTracer_diff"], _ = measure(lambda: request("debug_traceTransaction", [row["sample_hash"], {"tracer":"prestateTracer", "tracerConfig":{"diffMode":True,"disableStorage":True,"disableCode":True}, "timeout":"5s"}]),
@@ -58,7 +76,6 @@ def probe(config, chain, rpc, params):
             for key in ("callTracer", "prestateTracer_diff"):row["tracers"][key] = {"status":"not_tested", "reason":"Mined transaction hash required"}
         row["tracers"]["debug_traceCall"], _ = measure(lambda: request("debug_traceCall", [{"from":ZERO,"to":ZERO,"data":"0x","value":"0x0","gas":"0x5208"},"latest",{"tracer":"callTracer","timeout":"5s"}]),
                 lambda value:isinstance(value,dict) and ("type" in value or "calls" in value))
-        endpoints.append(row)
     result = {"chain_id":chain["chain_id"], "rpc":endpoints, "explorers":{}, "requests_used":budget.requests,
               "limitations":["Availability applies only to this sample and endpoint plan; it does not prove unlimited historical coverage", "Probe requests consume provider quota; no transaction is signed or sent"]}
     if params.get("explorer"):

@@ -58,4 +58,4 @@ def analysis_key(config, params):
     if not secret.is_absolute(): secret = config.path.parent/secret
     try: stat=secret.stat(); fingerprints.append((stat.st_mtime_ns,stat.st_size,stat.st_mode & 0o777))
     except OSError: fingerprints.append(None)
-    return hashlib.sha256(json.dumps(["analysis-v3",clean,config.raw,fingerprints],sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(["analysis-v4",clean,config.raw,fingerprints],sort_keys=True).encode()).hexdigest()

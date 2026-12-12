@@ -5,6 +5,8 @@ description: 用本地 Python 工具查询 EVM 钱包、分析合约与交易、
 
 # EVM Wallet
 
+**简体中文** · [English](SKILL.en.md)
+
 通过终端调用此项目独立脚本。先定位用户提供的工具包目录，选择目标机器上满足项目依赖的 Python 3.12 或更高版本解释器；从项目根目录运行，或使用脚本绝对路径。不要假设本文件所在目录就是工具包根目录。
 
 ## 初始化与参考资料
@@ -30,7 +32,7 @@ description: 用本地 Python 工具查询 EVM 钱包、分析合约与交易、
 - 转账、ERC-20 授权、NFT：`transfer.py`、`approve.py`、`nft.py`。
 - 日志、消息签名、简单批量：`events.py`、`signing.py`、`batch.py`。
 
-各子命令的 `--describe` 都提供机器可读 `accepted_fields`，无需读取配置、加载私钥或联网。复杂入口另有参数 schema 或示例。输入 JSON 用 `--input-json FILE|-`，对象为 `{"operation":"子命令","params":{...}}`，参数使用下划线。接受 `args` 的操作也接受互斥的 `args_file`，文件是 UTF-8 JSON 数组。标准输出是 JSON 信封，检查 `ok` 和 `error.code`。
+各子命令的 `--describe` 都提供机器可读的 `accepted_fields` 和 `required_fields`，无需读取配置、加载私钥或联网。缺参时查看 `data.missing_fields`。复杂入口另有参数 schema 或示例。输入 JSON 用 `--input-json FILE|-`，对象为 `{"operation":"子命令","params":{...}}`，参数使用下划线。接受 `args` 的操作也接受互斥的 `args_file`，文件是 UTF-8 JSON 数组。标准输出是 JSON 信封，检查 `ok` 和 `error.code`。
 
 `wallet.py balances --wallets trading,treasury` 和 `--wallets '["trading","treasury"]'` 等价；该子命令也接受 `--wallet` 作为 `--wallets` 的 CLI 别名，二者不能同时使用。JSON/Python 请求字段仍为 `wallets`，接受数组或逗号分隔字符串。标签含逗号时必须使用 JSON 数组。
 
@@ -43,7 +45,7 @@ description: 用本地 Python 工具查询 EVM 钱包、分析合约与交易、
 ## 执行流程
 
 1. 明确链和钱包 ID/唯一标签。查询可使用观察地址，写入必须选定钱包。
-2. 默认预览会模拟并估费。用户已授权相应操作时，显式设置 `execute: true` 执行；无需额外的交互确认命令。
+2. 默认预览会模拟并估费。用户已授权相应操作时，用可签名钱包显式设置 `execute: true`。观察钱包执行返回 `WATCH_ONLY_WALLET`。节点明确报告资金不足时检查 `INSUFFICIENT_BALANCE`。
 3. 金额使用字符串。`amount` 为人类单位，`amount_raw` 为最小单位整数，不能同时提供。Raw 的原生币金额使用 `value_wei`。
 4. 模拟失败先处理原因。只有用户明确要求绕过时，使用 `skip_simulation`、手动 `gas` 和 `reason`，不要自行隐藏失败。
 5. 广播状态未知时查询返回的原哈希，必要时用 `transaction.py replay` 重播同笔交易；不要用新 Nonce 重试业务操作。确认超时也不代表失败。先看 data.hash/status/broadcast_attempted 和 transactions；ok=false 可能只是确认查询失败。SIMULATION_REVERTED 是未广播的模拟/估 Gas 回退，EXECUTION_REVERTED 必须有已确认规范链失败回执。CONFIRMATION_TIMEOUT/CONFIRMATION_UNAVAILABLE 先等原 hash；不要重发业务。日志更新失败不改变已确认链上成功。
@@ -53,6 +55,8 @@ description: 用本地 Python 工具查询 EVM 钱包、分析合约与交易、
 使用链和交易哈希运行 `transaction.py inspect`，完整分析用 `analyze`。`decode` 和 `export-template` 支持自动标准/已验证 ABI 匹配，也接受用户明确 ABI/signature。4byte 候选必须保留歧义，不把可解码当作已确认；未确定签名的模板仅保存原始 calldata。
 
 Agent 分析默认先用 `analyze --view summary`，完整 JSON 信封含换行最多 2048 UTF-8 字节；需要证据再用 --view full（接口默认 full）。检查 truncated、risk_count、unknowns_count、token_count/nft_count，不能把省略当作没有。summary 不含 inspection 或 calldata；其 status 沿用 analysis_status，资金完整性另看 fund_flows.status。
+
+历史元数据不可用时，检查 `enhancements_missing` 和可用的最早区块。`token_metadata[].latest` 是标注区块差异的展示参考。带 `~` 的金额使用了最新元数据，核对历史余额和原始单位时读取 full 的相应证据。
 
 fund_flows 默认聚焦原 from，可用 --focus-address 指定对象。tokens 的 net=in-out；native 的 net_wei=spent-received 为净支出，net_with_fee_wei 包含观察地址承担的已知 EVM 执行费，不保证涵盖 blob/L2 附加费。symbol 缺失为 ?，decimals 缺失为 null；始终保留地址和最小单位整数。NFT 单独列出，日志流量不能当作任意代币存储余额的精确变化。未知原生币回流不等于 0；refund 只在有证据时标记。
 

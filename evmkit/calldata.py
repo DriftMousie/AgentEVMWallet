@@ -155,6 +155,7 @@ def timing(decoded,now=None,source="local_utc_clock",field_map=None,data=None):
 
 def refresh_timing(result):
     now=int(time.time());risks=[r for r in result.get("risks",[]) if r.get("generated_by")!="timing"]
+    seen = set()
     groups=[(result,result.get("input_decode",{}),{})]
     groups.extend((row,row.get("decoded") or {},{"call_path":row.get("path")}) for row in result.get("internal_calls",{}).get("calls",[]))
     groups.extend((row,row.get("decoded") or {},{"execution_index":row.get("execution_index")}) for row in result.get("declared_calls",{}).get("calls",[]))
@@ -162,6 +163,12 @@ def refresh_timing(result):
         owner["timing"]=timing(decoded,now)
         for field in owner["timing"]["fields"]:
             if field["expired"] is True:
+                path = context.get("call_path") or []
+                key = (tuple(field["field_path"]), field["deadline"], tuple(path), context.get("execution_index"))
+                if key in seen and ("call_path" not in context or context["call_path"] is not None):
+                    continue
+                if "call_path" not in context or context["call_path"] is not None:
+                    seen.add(key)
                 risks.append({"code":"DEADLINE_EXPIRED","severity":"warning","generated_by":"timing","field_path":field["field_path"],
                               "deadline":field["deadline"],"clock_source":"local_utc_clock","message":"Recognized time parameter is in the past; replay must be simulated",**context})
     result["risks"]=risks

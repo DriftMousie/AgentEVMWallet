@@ -27,6 +27,7 @@ class Budget:
         self.rpc_calls = 0
         self.rpc_by_method = {}
         self.batch_disabled = set()
+        self.earliest_state = {}
 
     def record_rpc(self, method, count=1):
         self.rpc_calls += count

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 
 from web3 import Web3, HTTPProvider
@@ -44,7 +45,35 @@ def optional_failure(error):
         out["rpc_error_kind"]="reverted"
         raw=revert_bytes(error.get("data"))
         if raw is not None:out["revert_data"]=raw
+    if out["error"] == "HISTORY_UNAVAILABLE":
+        match = re.search(r"\bearliest available(?: block)?[\s:=]+([0-9]{1,20})\b",
+                          str(error.get("message", "")), re.IGNORECASE)
+        if match:
+            out["earliest_available_block"] = int(match[1])
     return out
+
+
+STATE_METHODS = {"eth_call", "eth_getBalance", "eth_getCode", "eth_getStorageAt"}
+
+
+def pruned_request(method, params, budget, key):
+    earliest = budget.earliest_state.get(key)
+    if earliest is None or method not in STATE_METHODS:
+        return None
+    block = params[-1]
+    if isinstance(block, str) and re.fullmatch(r"0x[0-9a-fA-F]{1,64}", block) and int(block, 16) < earliest:
+        return {"error": "HISTORY_UNAVAILABLE", "rpc_name": key[1], "earliest_available_block": earliest}
+    return None
+
+
+def state_failure(error, method, budget, key):
+    details = optional_failure(error)
+    earliest = details.get("earliest_available_block")
+    if details["error"] == "HISTORY_UNAVAILABLE":
+        details["rpc_name"] = key[1]
+    if method in STATE_METHODS and earliest is not None:
+        budget.earliest_state[key] = max(earliest, budget.earliest_state.get(key, 0))
+    return details
 
 
 class RPC:
@@ -63,6 +92,7 @@ class RPC:
         mismatch = False
         last_not_found = False
         rejected = None
+        insufficient = None
         clients = self.clients if endpoint is None else [(name, client) for name, client in self.clients if name == endpoint]
         for _ in range(2 if endpoint is None else 1):
             for name, client in clients:
@@ -84,6 +114,12 @@ class RPC:
                     if not error and exc.args and isinstance(exc.args[0],dict):error=exc.args[0]
                     error=error if isinstance(error,dict) else {}
                     message=str(error.get("message",str(exc))).lower()
+                    if error.get("code") in (-32000, -32003) and any(
+                        marker in message for marker in ("outoffunds", "out of funds", "insufficient funds")
+                    ):
+                        insufficient = {"rpc_error_code": error["code"], "rpc_error_kind": "insufficient_funds",
+                                        "rpc_name": name}
+                        continue
                     reverted=isinstance(exc,ContractLogicError) or error.get("code")==3 or "execution reverted" in message
                     if not reverted and (error.get("code") in (-32005, -32002, -32603, 429) or any(t in message for t in ("rate limit","too many requests","timeout","timed out"))):
                         continue
@@ -108,6 +144,9 @@ class RPC:
                     continue
             if endpoint is None:
                 time.sleep(0.1)
+        if insufficient is not None:
+            raise ToolError("INSUFFICIENT_BALANCE", "RPC reported insufficient funds for transaction value or fees",
+                            data=insufficient)
         if rejected is not None:
             raise ToolError("RPC_REQUEST_REJECTED", "RPC rejected a read request; no contract execution failure has been established", data=rejected)
         if last_not_found:
@@ -179,11 +218,16 @@ class RPC:
         from .network import json_request
         last_code = "SOURCE_UNAVAILABLE"
         last_details = None
+        pruned = None
         for name, client in self.clients:
             if rpc_name is not None and name != rpc_name: continue
+            validation_key = (id(self), name)
+            skipped = pruned_request(method, params, budget, validation_key)
+            if skipped:
+                pruned = skipped
+                continue
             try:
                 url = client.provider.endpoint_uri
-                validation_key = (id(self), name)
                 if validation_key not in budget.validated_rpcs:
                     timeout=min(10,budget.spend("chain_validation"))
                     budget.record_rpc("eth_chainId")
@@ -201,8 +245,10 @@ class RPC:
                 response = json_request("POST", url, timeout=timeout,
                                         payload={"jsonrpc": "2.0", "id": 2, "method": method, "params": params})
                 if response.get("error"):
-                    last_code = optional_error_code(response["error"])
-                    last_details = optional_failure(response["error"])
+                    last_details = state_failure(response["error"], method, budget, validation_key)
+                    last_code = last_details["error"]
+                    if last_code == "HISTORY_UNAVAILABLE":
+                        pruned = last_details
                     continue
                 require("result" in response and response["result"] is not None, "Optional RPC returned no result", "SOURCE_NOT_FOUND")
                 budget.last_rpc_name = name
@@ -214,6 +260,8 @@ class RPC:
             except Exception:
                 last_code = "SOURCE_UNAVAILABLE"
                 last_details = None
+        if pruned is not None:
+            last_code, last_details = pruned["error"], pruned
         raise ToolError(last_code, "Optional RPC capability unavailable; base transaction data is preserved",data=last_details)
 
     def optional_batch(self, calls, budget):
@@ -222,39 +270,81 @@ class RPC:
         require(all(method == "eth_call" and isinstance(params,list) and len(params)==2 for method,params in calls),
                 "Only eth_call is allowed in metadata batches")
         from .network import json_request
-        fallback_allowed=False
+        single_endpoints = []
         last_code="SOURCE_UNAVAILABLE"
+        results = [None] * len(calls)
+        history_rows = {}
+        retried_history = set()
         for name, client in self.clients:
-            if (id(self),name) in budget.batch_disabled:
-                fallback_allowed=True;continue
+            key = (id(self), name)
+            if key in budget.batch_disabled:
+                single_endpoints.append(name)
+                continue
+            indices = []
+            for i, (method, params) in enumerate(calls):
+                if results[i] is not None or i in retried_history:
+                    continue
+                skipped = pruned_request(method, params, budget, key)
+                if skipped:
+                    history_rows.setdefault(i, skipped)
+                else:
+                    indices.append(i)
+            if not indices:
+                continue
+            retried_history.update(i for i in indices if i in history_rows)
             try:
-                if (id(self),name) not in budget.validated_rpcs:
+                if key not in budget.validated_rpcs:
                     self.optional_request("eth_blockNumber",[],budget,rpc_name=name)
                 timeout=min(15,budget.spend())
-                budget.record_rpc("eth_call",len(calls))
+                budget.record_rpc("eth_call",len(indices))
                 response = json_request("POST",client.provider.endpoint_uri,timeout=timeout,
-                    payload=[{"jsonrpc":"2.0","id":i,"method":method,"params":params} for i,(method,params) in enumerate(calls)])
-                require(isinstance(response,list) and len(response)==len(calls), "RPC batch unsupported", "CAPABILITY_UNAVAILABLE")
+                    payload=[{"jsonrpc":"2.0","id":i,"method":calls[i][0],"params":calls[i][1]} for i in indices])
+                require(isinstance(response,list) and len(response)==len(indices), "RPC batch unsupported", "CAPABILITY_UNAVAILABLE")
                 by_id = {row.get("id"):row for row in response if isinstance(row,dict)}
-                require(set(by_id)==set(range(len(calls))), "Invalid batch response IDs", "INVALID_RESPONSE")
-                return [optional_failure(by_id[i]["error"]) if by_id[i].get("error") else
-                        {"result":by_id[i]["result"]} if by_id[i].get("result") is not None else {"error":"SOURCE_NOT_FOUND"}
-                        for i in range(len(calls))]
+                require(set(by_id)==set(indices), "Invalid batch response IDs", "INVALID_RESPONSE")
+                for i in indices:
+                    row = by_id[i]
+                    if row.get("result") is not None and not row.get("error"):
+                        results[i] = {"result": row["result"]}
+                        continue
+                    details = state_failure(row["error"], calls[i][0], budget, key) if row.get("error") else {"error":"SOURCE_NOT_FOUND"}
+                    if details["error"] == "HISTORY_UNAVAILABLE":
+                        if i not in history_rows or details.get("earliest_available_block") is not None:
+                            history_rows[i] = details
+                    elif i not in history_rows:
+                        results[i] = details
             except ToolError as exc:
-                if exc.code == "ANALYSIS_LIMIT": raise
+                if exc.code == "ANALYSIS_LIMIT":
+                    last_code = exc.code
+                    break
                 last_code=exc.code
                 if exc.code in ("CAPABILITY_UNAVAILABLE","INVALID_RESPONSE"):
-                    fallback_allowed=True;budget.batch_disabled.add((id(self),name))
+                    single_endpoints.append(name)
+                    budget.batch_disabled.add(key)
             except Exception:
                 last_code="INVALID_RESPONSE"
-        if not fallback_allowed: return [{"error":last_code} for _ in calls]
-        results = []
-        for method, params in calls:
-            try: results.append({"result":self.optional_request(method,params,budget)})
+        for i, (method, params) in enumerate(calls):
+            if results[i] is not None:
+                continue
+            if i in history_rows:
+                results[i] = history_rows[i]
+                if last_code != "ANALYSIS_LIMIT":
+                    peer = next((name for name in single_endpoints
+                                 if name != history_rows[i].get("rpc_name")
+                                 and not pruned_request(method, params, budget, (id(self), name))), None)
+                    if peer is not None:
+                        try:
+                            results[i] = {"result": self.optional_request(method, params, budget, rpc_name=peer)}
+                        except ToolError as exc:
+                            last_code = exc.code
+                continue
+            if not single_endpoints or last_code == "ANALYSIS_LIMIT":
+                results[i] = {"error": last_code}
+                continue
+            try: results[i] = {"result":self.optional_request(method,params,budget)}
             except ToolError as exc:
-                results.append({"error":exc.code,**(exc.data if isinstance(exc.data,dict) else {})})
-                if exc.code == "ANALYSIS_LIMIT":
-                    results.extend({"error":exc.code} for _ in range(len(calls)-len(results))); break
+                results[i] = {**(exc.data if isinstance(exc.data,dict) else {}), "error":exc.code}
+                last_code = exc.code
         return results
 
     def health(self):

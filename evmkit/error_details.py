@@ -1,5 +1,6 @@
 """Safe diagnostics for exceptions crossing the public CLI and SDK boundaries."""
 import importlib.util
+import os
 from pathlib import Path
 import re
 import traceback
@@ -52,13 +53,13 @@ def exception_details(exc):
     return data
 
 
-def diagnostic_error(exc, context=None, *, invalid_input=False):
+def diagnostic_error(exc, context=None):
     if isinstance(exc, ImportError):
         error = dependency_error(exc.name)
         error.data = {**(context or {}), **error.data}
         return error
-    return ToolError(
-        "INVALID_INPUT" if invalid_input else "INTERNAL_ERROR",
-        "Missing or invalid operation parameters" if invalid_input else "Unexpected operation failure; inspect the error type and location",
-        data={**(context or {}), **exception_details(exc)},
-    )
+    details = {"exception_type": type(exc).__name__}
+    if os.getenv("HERMES_DEBUG") == "1":
+        details.update(exception_details(exc))
+    return ToolError("INTERNAL_ERROR", "Unexpected operation failure",
+                     data={**(context or {}), **details})

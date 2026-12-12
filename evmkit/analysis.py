@@ -4,6 +4,7 @@ import json
 import re
 import hashlib
 from eth_abi import decode, encode
+from eth_abi.exceptions import DecodingError
 from web3 import Web3
 
 from .abi import canonical, decode_call, encode_call, load_abi
@@ -13,10 +14,9 @@ from .network import Budget
 from .standards import entries, V2_ROUTER
 from .diagnostics import missing, combine
 from .cache import SnapshotCache, analysis_key
+from .proxy import IMPLEMENTATION_SLOT, BEACON_SLOT, ZEPPELIN_IMPLEMENTATION_SLOT, slot_address
 
 ZERO = "0x" + "0"*40
-IMPLEMENTATION_SLOT = hex(int.from_bytes(Web3.keccak(text="eip1967.proxy.implementation"), "big")-1)
-BEACON_SLOT = hex(int.from_bytes(Web3.keccak(text="eip1967.proxy.beacon"), "big")-1)
 
 
 def ashex(value):
@@ -76,11 +76,14 @@ class Analyzer:
         self.cache_scope = analysis_key(config,{"chain":chain["alias"]})
         self.metadata_addresses = set()
 
-    def issue(self, code, required=False):
+    def issue(self, code, required=False, details=None):
         if required:
             if code not in self.issues: self.issues.append(code)
         else:
-            self.enhancements_missing = combine(self.enhancements_missing, [missing(code)])
+            row = missing(code)
+            if details and details.get("earliest_available_block") is not None:
+                row["reason_detail"] = {key: details[key] for key in ("earliest_available_block", "rpc_name") if key in details}
+            self.enhancements_missing = combine(self.enhancements_missing, [row])
 
     def diagnostics(self):
         optional = getattr(self.sources, "enhancements_missing", [])
@@ -96,7 +99,8 @@ class Analyzer:
 
     def attempt(self, fn, code, required=False):
         try: return fn()
-        except ToolError as exc: self.issue(code+":"+exc.code, required)
+        except ToolError as exc:
+            self.issue(code + ":" + exc.code, required, exc.data if isinstance(exc.data, dict) else None)
         except Exception: self.issue(code+":INVALID_SOURCE_DATA", required)
         return None
 
@@ -124,6 +128,35 @@ class Analyzer:
         self.prefetch_metadata([target])
         return self.memo["metadata",target]
 
+    def _metadata_rows(self, calls):
+        try:
+            if hasattr(self.rpc, "optional_batch"):
+                return self.rpc.optional_batch(calls, self.budget)
+        except ToolError as exc:
+            details = exc.data if isinstance(exc.data, dict) else {}
+            return [{**details, "error": exc.code} for _ in calls]
+        rows = []
+        for method, params in calls:
+            try:
+                rows.append({"result": self.query(method, params)})
+            except ToolError as exc:
+                rows.append({**(exc.data if isinstance(exc.data, dict) else {}), "error": exc.code})
+        return rows
+
+    @staticmethod
+    def _metadata_value(row, field):
+        try:
+            raw = bytes.fromhex(ashex(row["result"])[2:])
+            if field == "decimals":
+                return decode(["uint8"], raw)[0]
+            try:
+                symbol = decode(["string"], raw)[0]
+            except DecodingError:
+                symbol = raw.rstrip(b"\0").decode("utf-8") if len(raw) == 32 else ""
+            return symbol[:128] if symbol and all(c.isprintable() for c in symbol) else None
+        except (ValueError, TypeError, KeyError, DecodingError, ToolError):
+            return None
+
     def prefetch_metadata(self, targets):
         pending = []
         block_hash = self.memo.get("block_hash")
@@ -138,30 +171,37 @@ class Analyzer:
             pending.append((target,key))
         for offset in range(0,len(pending),10):
             group = pending[offset:offset+10]
-            calls = [("eth_call",[{"to":target,"data":encode_call(signature,[])},self.block])
-                     for target,_ in group for signature in ("decimals()","symbol()")]
-            if hasattr(self.rpc,"optional_batch"):
-                rows = self.attempt(lambda:self.rpc.optional_batch(calls,self.budget),"TOKEN_METADATA") or [{} for _ in calls]
-            else:
-                rows = [{"result":self.attempt(lambda:self.query(method,params),"TOKEN_METADATA")} for method,params in calls]
+            fields = ("decimals", "symbol")
+            calls = [("eth_call", [{"to": target, "data": encode_call(field + "()", [])}, self.block])
+                     for target, _ in group for field in fields]
+            rows = self._metadata_rows(calls)
+            fallback_indices = [i for i, row in enumerate(rows)
+                                if self.block.startswith("0x") and row.get("error") == "HISTORY_UNAVAILABLE"]
+            fallback_calls = [(calls[i][0], [calls[i][1][0], "latest"]) for i in fallback_indices]
+            latest = dict(zip(fallback_indices, self._metadata_rows(fallback_calls))) if fallback_calls else {}
             for row in rows:
-                if row.get("error"): self.issue("TOKEN_METADATA:"+row["error"])
+                if row.get("error"):
+                    self.issue("TOKEN_METADATA:" + row["error"], details=row)
+            for row in latest.values():
+                if row.get("error"):
+                    self.issue("TOKEN_METADATA_LATEST:" + row["error"], details=row)
             for i,(target,key) in enumerate(group):
-                decimals,symbol = None,None
-                try: decimals = decode(["uint8"],bytes.fromhex(ashex(rows[i*2]["result"])[2:]))[0]
-                except Exception: pass
-                try:
-                    raw = bytes.fromhex(ashex(rows[i*2+1]["result"])[2:])
-                    try: symbol = decode(["string"],raw)[0]
-                    except Exception:
-                        if len(raw)==32: symbol=raw.rstrip(b"\0").decode("utf-8")
-                    if not isinstance(symbol,str) or not symbol or not all(c.isprintable() for c in symbol): symbol=None
-                except Exception: pass
-                out={"address":target,"decimals":decimals,"symbol":symbol[:128] if symbol else None,
-                     "source":"rpc","block":self.block,"status":"complete" if decimals is not None and symbol else "partial"}
-                self.memo["metadata",target]=out
-                if out["status"]=="complete" and block_hash: self.persistent.put(key,out,3600)
-                if out["status"]!="complete": self.issue("TOKEN_METADATA_PARTIAL")
+                values = {field: self._metadata_value(rows[2*i+j], field) for j, field in enumerate(fields)}
+                fallback = {field: self._metadata_value(latest.get(2*i+j, {}), field)
+                            for j, field in enumerate(fields)}
+                historical_complete = all(value is not None for value in values.values())
+                out = {"address": target, **values, "source": "rpc", "block": self.block,
+                       "status": "complete" if historical_complete else "partial"}
+                if any(value is not None for value in fallback.values()):
+                    out["latest"] = {**fallback, "source": "rpc@latest", "block": "latest", "block_mismatch": True}
+                    self.issue("TOKEN_METADATA:LATEST_FALLBACK")
+                    if all(values[field] is not None or fallback[field] is not None for field in fields):
+                        out["status"] = "complete_from_latest"
+                self.memo["metadata", target] = out
+                if not historical_complete:
+                    self.issue("TOKEN_METADATA_PARTIAL")
+                elif block_hash:
+                    self.persistent.put(key, out, 3600)
 
     def kind(self, target, vault=False):
         target = address(target)
@@ -202,14 +242,15 @@ class Analyzer:
             minimal = re.fullmatch(r"0x363d3d373d3d3d363d73([0-9a-f]{40})5af43d82803e903d91602b57fd5bf3", code)
             if minimal: out.update(address=address("0x"+minimal[1]), type="eip1167")
             elif code != "0x":
-                for slot, kind in [(IMPLEMENTATION_SLOT, "eip1967"), (BEACON_SLOT, "eip1967_beacon")]:
+                for slot, kind in [(IMPLEMENTATION_SLOT, "eip1967"), (BEACON_SLOT, "eip1967_beacon"),
+                                   (ZEPPELIN_IMPLEMENTATION_SLOT, "zeppelin-legacy")]:
                     try:
                         raw = ashex(self.query("eth_getStorageAt", [target, slot, self.block]))
-                        if len(raw) != 66 or int(raw, 16) == 0: continue
-                        implementation = address("0x"+raw[-40:])
+                        implementation = slot_address(raw)
+                        if not implementation: continue
                         if kind == "eip1967_beacon":
                             implementation = self.quiet_call(implementation, "implementation()", [], ["address"])
-                        if implementation and self.code(implementation) != "0x":
+                        if implementation and address(implementation) != target and self.code(implementation) != "0x":
                             out.update(address=address(implementation), type=kind); break
                     except ToolError as exc:
                         if exc.code == "ANALYSIS_LIMIT": self.issue(exc.code)
@@ -324,10 +365,17 @@ class Analyzer:
         meta = {"address": None, "decimals": self.chain["decimals"], "symbol": self.chain.get("symbol"), "source": "chain_config", "status": "complete"} if native else self.metadata(target)
         readable = formatted(raw, meta["decimals"]) if meta["decimals"] is not None else None
         if meta["status"] != "complete": self.issue("TOKEN_METADATA_PARTIAL")
-        return {"argument": argument, "raw": str(raw), "token_address": meta["address"], "decimals": meta["decimals"],
-                "symbol": meta["symbol"], "amount": readable,
-                "amount_readable": f"{readable} {meta['symbol']}" if readable is not None and meta["symbol"] else None,
-                "source": meta["source"], "block": self.block}
+        result = {"argument": argument, "raw": str(raw), "token_address": meta["address"], "decimals": meta["decimals"],
+                  "symbol": meta["symbol"], "amount": readable,
+                  "amount_readable": f"{readable} {meta['symbol']}" if readable is not None and meta["symbol"] else None,
+                  "source": meta["source"], "block": self.block}
+        if latest := meta.get("latest"):
+            decimals = meta["decimals"] if meta["decimals"] is not None else latest["decimals"]
+            symbol = meta["symbol"] or latest["symbol"]
+            result["latest_metadata"] = latest
+            if decimals is not None and symbol:
+                result["latest_amount_readable"] = f"~{formatted(raw, decimals)} {symbol}"
+        return result
 
     def route_amounts(self, decoded, value_wei=None):
         """Known Router layouts, or typed/named ABI parameters; never 4byte guesses."""
@@ -404,6 +452,8 @@ class Analyzer:
             if raw < 0:
                 annotation["amount"] = signed_format(raw, annotation["decimals"]) if annotation["decimals"] is not None else None
                 annotation["amount_readable"] = f"{annotation['amount']} {annotation['symbol']}" if annotation["amount"] is not None and annotation["symbol"] else None
+                if latest := annotation.get("latest_amount_readable"):
+                    annotation["latest_amount_readable"] = "~-" + latest[1:]
             role = "reserve" if field.startswith("reserve") else "pool_input" if field.endswith("In") else "pool_output" if field.endswith("Out") else "protocol_fee" if field.startswith("protocolFees") else "repaid" if field.startswith("paid") else "pool_delta" if decoded["event"] == "Swap" else "event_amount"
             annotation.update(role=role, scope="pool", binding={"kind":"pool_token", "pool_address":target,
                               "function":f"token{position}()", "block":self.block})
@@ -644,13 +694,16 @@ class Analyzer:
             return {"status": "unavailable", "reason": "No canonical mined receipt", "native_transaction": [], "token_event_flows": [], "block_level": []}
         subjects = self.subjects(transaction, events)
         native, flows, block_rows, tokens, omitted = [], {}, [], [], []
+        skipped = {}
         supplied_tokens = self.params.get("tokens", [])
         require(isinstance(supplied_tokens, list), "tokens must be a JSON array")
         tokens.extend(address(t) for t in supplied_tokens)
+        confirmed_tokens = set(tokens)
         tokens.extend(self.memo.get("route_tokens", []))
         target = address(transaction["to"]) if transaction.get("to") else None
         if target and (self.memo.get(("kind", target, False)) == "erc20" or self.memo.get(("kind", target, True)) == "erc4626"):
             tokens.append(target)
+            confirmed_tokens.add(target)
         if target and self.memo.get(("asset", target)):
             tokens.append(self.memo["asset", target])
         for event in events:
@@ -689,6 +742,7 @@ class Analyzer:
                 args = decoded["args"]
                 if "value" not in args: continue  # ERC-721 token IDs are not fungible amounts.
                 token = address(event["address"])
+                confirmed_tokens.add(token)
                 if token not in tokens: tokens.append(token)
                 for role, sign in (("from", -1), ("to", 1)):
                     who = address(args[role])
@@ -701,16 +755,50 @@ class Analyzer:
                                "delta": signed_format(delta, meta["decimals"]) if meta["decimals"] is not None else None,
                                "symbol": meta["symbol"], "scope": "transaction_events", "source": "receipt.Transfer",
                                "is_exact_balance_change": False})
-        tokens = list(dict.fromkeys(tokens))
+        candidates = []
+        for token in dict.fromkeys(tokens):
+            kind = self.memo.get(("kind", token, False)) or self.memo.get(("kind", token, True))
+            if kind in ("erc721", "erc1155"):
+                skipped[token] = "non_fungible_token"
+            else:
+                candidates.append(token)
+                if kind in ("erc20", "erc4626") or self.memo.get(("metadata", token), {}).get("status") == "complete":
+                    confirmed_tokens.add(token)
+        tokens = candidates
         if len(tokens)>self.options["max_tokens"]: self.issue("BALANCE_TOKENS_TRUNCATED")
         tokens = tokens[:self.options["max_tokens"]]
         number = int(receipt["blockNumber"])
         if number == 0:
             self.issue("GENESIS_HAS_NO_PREVIOUS_BLOCK")
         else:
-            planned = len(subjects) * (len(tokens)+1)
+            pre, post = hex(number - 1), hex(number)
+            for token in tokens:
+                if self.memo.get(("code", token, pre)) == self.memo.get(("code", token, post)) == "0x":
+                    skipped[token] = "no_code"
+            observed = set()
+
+            def read_balance(who, token, block, stage):
+                try:
+                    if token is None:
+                        return int(self.query("eth_getBalance", [who, block]), 16), None
+                    tx = {"to": token, "data": encode_call("balanceOf(address)", [who])}
+                    raw = ashex(self.query("eth_call", [tx, block]))
+                    if raw == "0x":
+                        return None, "no_balance_of"
+                    if len(raw) == 66:
+                        return int(raw, 16), None
+                except ToolError as exc:
+                    self.issue(stage + ":" + exc.code, details=exc.data if isinstance(exc.data, dict) else None)
+                    return None, missing(stage + ":" + exc.code)["reason"]
+                except (ValueError, TypeError):
+                    pass
+                self.issue(stage + ":INVALID_SOURCE_DATA")
+                return None, "invalid_source_data"
+
             for who in subjects:
                 for token in [None]+tokens:
+                    if token in skipped:
+                        continue
                     capacity = self.budget.requests_limit - self.budget.reserve_requests - self.budget.requests
                     try: self.budget.remaining()
                     except ToolError: capacity = 0
@@ -718,18 +806,29 @@ class Analyzer:
                         self.issue("BLOCK_BALANCES:ANALYSIS_LIMIT")
                         omitted.append({"address":who, "token_address":token})
                         continue
-                    def read_balance(block):
-                        return int(self.query("eth_getBalance", [who, hex(block)]), 16) if token is None else self.call(token, "balanceOf(address)", [who], ["uint256"], hex(block))
-                    a = self.attempt(lambda: read_balance(number-1), "BLOCK_PRE_BALANCE")
-                    b = self.attempt(lambda: read_balance(number), "BLOCK_POST_BALANCE")
-                    meta = self.metadata(token) if token else {"decimals": self.chain["decimals"], "symbol": self.chain.get("symbol")}
+                    a, pre_reason = read_balance(who, token, pre, "BLOCK_PRE_BALANCE")
+                    b, post_reason = read_balance(who, token, post, "BLOCK_POST_BALANCE")
+                    if pre_reason == post_reason == "no_balance_of" and token not in observed and token not in confirmed_tokens:
+                        skipped[token] = "no_balance_of"
+                        continue
+                    observed.add(token)
+                    if "no_balance_of" in (pre_reason, post_reason):
+                        self.issue("BLOCK_BALANCES:NO_BALANCE_OF")
+                    if token is None:
+                        meta = {"decimals": self.chain["decimals"], "symbol": self.chain.get("symbol")}
+                    elif a is not None or b is not None:
+                        meta = self.metadata(token)
+                    else:
+                        meta = self.memo.get(("metadata", token), {"decimals": None, "symbol": None})
                     block_rows.append({"address": who, "token_address": token, "pre_block": number-1, "post_block": number,
                                        "pre_raw": str(a) if a is not None else None, "post_raw": str(b) if b is not None else None,
                                        "delta_raw": str(b-a) if a is not None and b is not None else None,
                                        "delta": signed_format(b-a, meta["decimals"]) if a is not None and b is not None and meta["decimals"] is not None else None,
                                        "symbol": meta["symbol"], "scope": "block", "source": "historical_rpc",
                                        "status": "complete" if a is not None and b is not None else "unavailable",
+                                       "pre_reason": pre_reason, "post_reason": post_reason,
                                        "is_transaction_attribution": False})
+            planned = len(subjects) * (1 + sum(token not in skipped for token in tokens))
         block_complete = number == 0 or len(block_rows) == planned and all(r["status"] == "complete" for r in block_rows)
         return {"status": "complete" if native_status == "complete" and block_complete else "partial",
                 "native_transaction_status": native_status, "native_transaction": native,
@@ -737,7 +836,9 @@ class Analyzer:
                 "token_event_flows": token_rows, "block_level": block_rows,
                 "block_level_status": "not_applicable" if number == 0 else "complete" if len(block_rows) == planned and all(r["status"] == "complete" for r in block_rows) else "partial",
                 "block_level_coverage": {"planned_pairs": 0 if number == 0 else planned, "attempted_pairs":len(block_rows),
-                                         "completed_pairs":sum(r["status"] == "complete" for r in block_rows), "omitted_pairs":omitted},
+                                         "completed_pairs":sum(r["status"] == "complete" for r in block_rows), "omitted_pairs":omitted,
+                                         "skipped_tokens": [{"token_address": token, "status": "not_applicable", "reason": reason}
+                                                            for token, reason in skipped.items()]},
                 "execution_fee_paid_wei": self.inspection.get("execution_fee_paid_wei"),
                 "limitations": ["Event flows are not guaranteed token balance changes", "Block differences may include other transactions"]}
 

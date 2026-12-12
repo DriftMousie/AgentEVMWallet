@@ -82,6 +82,8 @@ def fund_flows(analyzer, transaction, receipt, internals, changes):
         meta=analyzer.metadata(location)
         row.update(symbol=meta["symbol"] or "?",decimals=meta["decimals"],metadata_status=meta["status"],
                    net=str(row["in"]-row["out"]),source="receipt.Transfer",confidence="logs_derived",is_exact_balance_change=False)
+        if meta.get("latest"):
+            row["latest_metadata"] = meta["latest"]
         row["in"],row["out"]=str(row["in"]),str(row["out"])
         token_rows.append(row)
     nft_rows=[]

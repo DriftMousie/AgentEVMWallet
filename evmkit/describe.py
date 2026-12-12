@@ -3,15 +3,15 @@ SUPPORTED={("transaction","analyze"),("transaction","plan"),("address","history"
 
 
 def describe(module,operation):
-    from .operations import OPS
+    from .operations import OPS, required_fields
     from .common import require
     require(operation in OPS.get(module, {}), "Unknown operation")
     accepted=sorted(OPS[module][operation])
+    required = required_fields(module, operation)
     if module=='contract' and operation in ('introspect','diagnose'):
-        return {**contract_describe(operation), "accepted_fields":accepted}
+        return {**contract_describe(operation), "accepted_fields":accepted, "required_fields":required}
     if (module,operation) not in SUPPORTED:
-        return basic_description(module, operation, accepted)
-    required={"analyze":["chain","hash"],"plan":["chain","hash"],"history":["chain","address"],"actions":["chain","address"],"patch":["chain","verify"]}[operation]
+        return {**basic_description(module, operation, accepted), "required_fields":required}
     booleans={"external","trace","require_trace","no_cache","include_inputs","verify"}
     numbers={"limit","time_budget_seconds","max_requests","max_frames","max_depth","max_pages","max_tokens","max_addresses","word","take_candidate"}
     arrays={"tokens","addresses","set"}
@@ -59,7 +59,7 @@ def describe(module,operation):
     if operation=="plan":
         schema["not"] = {"required":["take_call","take_candidate"]}
         schema["allOf"] = [{"not":{"required":["wallet","address"]}}]
-    return {"schema_version":1,"operation":module+"."+operation,"accepted_fields":accepted,"when_to_use":[use],
+    return {"schema_version":1,"operation":module+"."+operation,"accepted_fields":accepted,"required_fields":required,"when_to_use":[use],
             "when_not_to_use":["Do not infer chain from hash", "Do not interpret event flows as all token storage changes"] if operation=="analyze" else
                               ["Not for signing or broadcasting", "Simulation does not prove intended semantics"] if operation in ("plan","patch") else ["Not for exhaustive lifetime/internal-call history"],
             "input_schema":schema,
@@ -84,8 +84,7 @@ def basic_description(module, operation, accepted):
     if "args_file" in accepted:
         result["args_file"] = "Local UTF-8 JSON array path. Provide either args or args_file."
     if (module, operation) == ("contract", "write"):
-        result.update(description="Uses latest/pending live state. No no_cache field. Preview requires a wallet and explicit ABI; execute broadcasts.",
-                      required_fields=["chain","wallet","contract","abi","function"])
+        result.update(description="Uses latest/pending live state. No no_cache field. Preview requires a wallet and explicit ABI; execute broadcasts.")
     if (module, operation) == ("contract", "math"):
         from .position_math import MATH_FIELDS
         result.update(description="Offline V3/V4 Q64.96 price and principal math. Amounts are raw.",
@@ -93,8 +92,11 @@ def basic_description(module, operation, accepted):
                       examples=["python contract.py math tick2sqrt --tick -176040"])
     if (module, operation) == ("contract", "storage"):
         result.update(description="Read one storage word at a pinned mined block. Optional layout lists fields from low to high bits.",
-                      required_fields=["chain","contract"],
                       source_options=[["slot"],["slot_hex"],["mapping_key","base_slot"]])
+    if (module, operation) == ("nft", "info"):
+        result["defaults"] = {"standard": "721"}
+    if (module, operation) == ("events", "read"):
+        result["description"] = "Provide a canonical event signature in event, or raw topic filters in topics."
     return result
 
 

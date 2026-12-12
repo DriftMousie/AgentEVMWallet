@@ -14,3 +14,4 @@ bsc,backup,,20,false
 bsc,trace-archive-optional,,30,false
 sepolia,primary,,10,false
 sepolia,backup,,20,false
+sepolia,trace-archive-optional,,30,false

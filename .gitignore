@@ -24,5 +24,13 @@ htmlcov/
 test-results/
 Agent_Test_Report*.md
 Agent_Test_Report*.MD
+测试报告*.[Mm][Dd]
+
+# Local plans and change notes.
+/[Pp][Ll][Aa][Nn].[Mm][Dd]
+*修改建议*.[Mm][Dd]
+[Ff][Ii][Xx]_[Nn][Oo][Tt][Ee][Ss]*.[Mm][Dd]
+/新功能增加.[Mm][Dd]
+
 config/*.local.toml
 config/*.local.csv

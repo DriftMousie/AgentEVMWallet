@@ -1,5 +1,7 @@
 # 合约结构与退出诊断
 
+**简体中文** · [English](introspect.en.md)
+
 从合约地址出发回答“它是什么、有哪些状态、可能通过哪里退出”。transaction.analyze 分析已发生的交易；contract.introspect / diagnose 分析所选区块的合约。不是安全审计、反编译器或实际赎回结果。
 
 ## 命令与配置
@@ -39,7 +41,8 @@ summary 的完整 JSON 信封含换行最多 2048 UTF-8 字节，不携带 ABI �
 
 ## 代理与缓存正确性
 
-- 支持标准 EIP-1967 实现/beacon 槽、EIP-1822、精确 EIP-1167 运行时模板及 EIP-7702 委托标记。不是任意代理解析器；getter 或浏览器实现地址只是候选，不单独证明执行结构。
+- 支持标准 EIP-1967 实现/beacon 槽、legacy Zeppelin、EIP-1822、精确 EIP-1167 运行时模板及 EIP-7702 委托标记。legacy Zeppelin 返回 `proxy_type=zeppelin-legacy`、`pointer_evidence=legacy_implementation_slot`，并尽力读取同一区块的 `layers[].proxy_admin`。
+- 已验证 ABI 的只读 `implementation()` 可提供候选。只有 getter 证据时返回 `proxy_type=getter_inferred`、`is_proxy=null`、`resolution_status=partial`，`effective_address` 保持未知。浏览器报告的实现地址同样属于候选证据。
 - 每次重新读取实现指针。同一代理升级后自身 code_hash 往往不变，不能用它缓存旧的结构。
 - layers 分开 code_address、storage_address、call_address。实现 ABI 用于调用代理；实现自身账户的存储不代表用户状态。代理 management_abi 单独保留，不并入业务 ABI。
 - 最多跟随 4 次实现跳转，检测环、无代码和超限。嵌套固定指针可继续；嵌套代理需要但无法确认存储上下文时返回 PROXY_CONTEXT_UNRESOLVED，不沿实现自身存储伪造链条。

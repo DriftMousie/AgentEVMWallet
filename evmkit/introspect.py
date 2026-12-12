@@ -5,6 +5,7 @@ import json
 import re
 import time
 from eth_abi import decode,encode
+from eth_abi.exceptions import DecodingError
 from eth_utils.abi import collapse_if_tuple
 from web3 import Web3
 from .abi import canonical,encode_call,resolve,decode_revert
@@ -13,10 +14,11 @@ from .explorers import Sources
 from .cache import SnapshotCache
 from .network import Budget
 from .materials import material
+from .proxy import (
+    IMPLEMENTATION_SLOT as IMPL, BEACON_SLOT as BEACON, PROXIABLE_SLOT as LEGACY,
+    ZEPPELIN_IMPLEMENTATION_SLOT, ZEPPELIN_ADMIN_SLOT, slot_address,
+)
 
-IMPL=hex(int.from_bytes(Web3.keccak(text='eip1967.proxy.implementation'),'big')-1)
-BEACON=hex(int.from_bytes(Web3.keccak(text='eip1967.proxy.beacon'),'big')-1)
-LEGACY=Web3.to_hex(Web3.keccak(text='PROXIABLE'))
 ZERO='0x'+'00'*20
 RELATIONS=('core','validator','underlying','asset','grvDistributor','rebateDistributor','rateModel','owner','admin','keeper','priceCalculator','implementation','target','beacon')
 PRIORITY=('name','symbol','decimals','totalSupply','core','underlying','asset','validator','paused','getCash','exchangeRate','totalAssets','owner','admin','balanceOf','allowance')
@@ -96,10 +98,25 @@ class Inspector:
             self.issue('source' if source else 'abi',exc.code,target);self.materials[key]=empty;return empty
 
     def _pointer(self,storage,slot):
-        raw=hexdata(self.query('eth_getStorageAt',[storage,slot,self.block]));require(len(raw)==66,'Invalid proxy slot','INVALID_RESPONSE')
-        if int(raw,16)==0:return None
-        require(int(raw[2:26],16)==0,'Non-address proxy slot','INVALID_RESPONSE')
-        return address('0x'+raw[-40:])
+        return slot_address(self.query('eth_getStorageAt', [storage, slot, self.block]))
+
+    def _getter_candidate(self, target, info):
+        if info.get('verified') is not True:
+            return None
+        getters = [
+            item for item in info.get('abi') or []
+            if item.get('type') == 'function' and item.get('name') == 'implementation'
+            and item.get('inputs') == [] and item.get('stateMutability') in ('view', 'pure')
+            and [field.get('type') for field in item.get('outputs', [])] == ['address']
+        ]
+        if not getters:
+            return None
+        try:
+            raw = self.query('eth_call', [{'to': target, 'data': encode_call('implementation()', [])}, self.block])
+            candidate = slot_address(raw)
+            return candidate if candidate != target else None
+        except ToolError:
+            return None
 
     def structure(self,root):
         root=address(root)
@@ -136,9 +153,14 @@ class Inspector:
                             self.edges.append({'from':root,'to':beacon,'name':'beacon','evidence':'eip1967_beacon_slot'})
                             kind='eip1967_beacon';signal='beacon_slot_and_getter'
                         else:
-                            pointer=self._pointer(root,LEGACY)
-                            if pointer:kind='eip1822';signal='proxiable_slot'
-                except (ToolError,ValueError) as exc:
+                            pointer = self._pointer(root, ZEPPELIN_IMPLEMENTATION_SLOT)
+                            if pointer:
+                                kind, signal = 'zeppelin-legacy', 'legacy_implementation_slot'
+                            else:
+                                pointer = self._pointer(root, LEGACY)
+                                if pointer:
+                                    kind, signal = 'eip1822', 'proxiable_slot'
+                except (ToolError, ValueError, DecodingError) as exc:
                     self.issue('structure',exc.code if isinstance(exc,ToolError) else 'invalid_pointer',root);result['resolution_status']='partial'
             elif (info.get('metadata') or {}).get('is_proxy'):
                 result['resolution_status']='partial';self.issue('structure','PROXY_CONTEXT_UNRESOLVED',current)
@@ -149,11 +171,24 @@ class Inspector:
                 if depth==0 and kind=='eip7702':result['kind']='delegated_account'
                 if result['proxy_type'] is None:result['proxy_type']=kind
                 layer['role']='proxy';layer['pointer_evidence']=signal;layer['management_abi']=info.get('abi')
+                if kind == 'zeppelin-legacy':
+                    try:
+                        layer['proxy_admin'] = self._pointer(root, ZEPPELIN_ADMIN_SLOT)
+                    except ToolError as exc:
+                        self.issue('proxy_admin', exc.code, root)
                 self.edges.append({'from':current,'to':pointer,'name':'implementation','evidence':signal,'storage_address':root})
                 if depth==self.limits['max_proxy_depth']:
                     result.update(depth_limited=True,resolution_status='partial');self.issue('structure','PROXY_DEPTH_EXCEEDED',root);break
                 current=pointer;continue
             reported=(info.get('metadata') or {}).get('implementations') or []
+            if depth == 0:
+                candidate = self._getter_candidate(root, info)
+                if candidate:
+                    result.update(is_proxy=None, proxy_type='getter_inferred', resolution_status='partial',
+                                  candidates=list(dict.fromkeys([candidate, *reported]))[:10])
+                    layer['pointer_evidence'] = 'implementation_getter'
+                    self.issue('structure', 'GETTER_PROXY_UNCONFIRMED', root)
+                    break
             if depth==0 and reported:
                 result.update(resolution_status='partial',candidates=reported[:10]);self.issue('structure','REPORTED_PROXY_UNCONFIRMED',root);break
             if result['resolution_status']=='complete':
@@ -392,6 +427,8 @@ def summary_envelope(response):
           'probes':[{k:r.get(k) for k in ('function','status','values')} for r in full.get('probes',[])],
           'issues':full.get('issues',[]),'trimmed':{'probes':0,'issues':0,'verdict_checks':0,'blockers':0,'unknowns':0,'verdict_fields':0},'truncated':False}
     if v:body['verdict']=deepcopy(v)
+    if 'missing_fields' in full:
+        body['missing_fields'] = full['missing_fields']
     out={**response,'data':body,'warnings':[]}
     def size():return len((json.dumps(out,ensure_ascii=False,separators=(',',':'))+'\n').encode())
     if v:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -71,6 +72,24 @@ def txhash(value):
     result = hexdata(value)
     require(len(result) == 66, "Transaction hash must be 32 bytes")
     return result
+
+
+def timestamp_fields(value):
+    """Normalize RPC or explorer timestamps while callers retain raw fields."""
+    timestamp = None
+    try:
+        if isinstance(value, int) and not isinstance(value, bool):
+            timestamp = datetime.fromtimestamp(value, timezone.utc)
+        elif isinstance(value, str):
+            if re.fullmatch(r"(?:[0-9]{1,20}|0x[0-9a-fA-F]{1,16})", value):
+                timestamp = datetime.fromtimestamp(int(value, 16 if value.startswith("0x") else 10), timezone.utc)
+            else:
+                timestamp = datetime.fromisoformat(value)
+                timestamp = timestamp.replace(tzinfo=timezone.utc) if timestamp.tzinfo is None else timestamp.astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        pass
+    return {"timestamp_iso": timestamp.isoformat().replace("+00:00", "Z") if timestamp else None,
+            "timestamp_epoch": str(int(timestamp.timestamp())) if timestamp else None}
 
 
 def units(value, decimals):

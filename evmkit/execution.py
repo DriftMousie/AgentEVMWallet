@@ -49,7 +49,7 @@ def guarded_execution(method):
             return method(self, wallet, *args, **kwargs, context=ctx)
         except Exception as original:
             exc = original if isinstance(original, ToolError) else ToolError("INTERNAL_ERROR", "Execution stage failed; sensitive exception details are withheld")
-            if execute and not ctx["hash"] and ctx.get("sender"):
+            if execute and not ctx["hash"] and ctx.get("sender") and exc.code != "WATCH_ONLY_WALLET":
                 try:
                     after=self.rpc.read(lambda w:w.eth.get_transaction_count(ctx["sender"], "pending"))
                     before=ctx.get("pending_nonce_before")

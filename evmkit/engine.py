@@ -229,7 +229,7 @@ class Engine:
         require(isinstance(execute,bool),"execute must be boolean")
         if params.get("wait") or params.get("confirmations") is not None:
             wait_options(params.get("confirmations",self.chain["confirmations"]), params.get("timeout",120))
-        if execute:require(wallet["account"] is not None,"Watch-only wallet cannot sign","WALLET_ERROR")
+        if execute:require(wallet["account"] is not None,"Watch-only wallet cannot sign","WATCH_ONLY_WALLET")
         skip=params.get("skip_simulation",False)
         if skip:require(params.get("gas") is not None and isinstance(params.get("reason"),str) and params["reason"].strip(),"Skipping simulation requires gas and a reason")
         sender,chain_id=wallet["address"],self.chain["chain_id"]
@@ -308,6 +308,8 @@ class Engine:
 
     @guarded_execution
     def replay(self, wallet, hash_, params, *, context):
+        if params.get("execute"):
+            require(wallet["account"], "Watch-only wallet cannot sign", "WATCH_ONLY_WALLET")
         hash_=txhash(hash_)
         if params.get("wait") or params.get("confirmations") is not None:
             wait_options(params.get("confirmations",self.chain["confirmations"]), params.get("timeout",120))
@@ -315,7 +317,6 @@ class Engine:
         require(record["chain_id"]==self.chain["chain_id"] and record["sender"]==wallet["address"],"Record does not match chain and wallet")
         context.update(hash=hash_,nonce=record["tx"]["nonce"],status="signed_not_broadcast")
         if not params.get("execute"):return {"status":"preview","hash":hash_,"transaction":record["tx"]}
-        require(wallet["account"],"Watch-only wallet cannot sign","WALLET_ERROR")
         with journal.lock(self.chain["chain_id"],wallet["address"]):
             context["phase"]="signing"
             signed=wallet["account"].sign_transaction(record["tx"])

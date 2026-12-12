@@ -1,5 +1,7 @@
 # 交易自动分析参考
 
+**简体中文** · [English](analysis.en.md)
+
 所有命令相对工具包根目录运行。分析只读，不签名、不广播；CLI 的 analyze、decode、inspect、export-template、address.history/actions、chain.probe 和 events.read 不加载 `.env` 私钥。Python 调用可使用 `Toolkit(Config(load_wallets=False))`。
 
 ## 入口与默认行为
@@ -145,7 +147,7 @@ analyze 的 data 包含：
 | balance_changes | 原生币交易级差值、代币事件流量和区块级差值 |
 | internal_calls | 调用树或浏览器摘要、完整性与来源 |
 | fund_flows | 观察地址的原生币、ERC-20 与 NFT 日志/trace 资金流及覆盖范围 |
-| token_metadata | 日志发出地址与识别资产的区块元数据，查询失败也保留地址 |
+| token_metadata | 日志发出地址与识别资产的区块元数据，可附来自最新状态的展示参考 |
 | suggested_next / issues | 结构化的只读后续建议与核心问题 |
 | cached / analyzed_at / cache | 快照命中、分析时间、校验时间与本轮请求数 |
 | classification | 业务意图、接口证据、置信状态和是否生效 |
@@ -211,7 +213,7 @@ DEX Swap 金额不会再次计入 Transfer 的 token_event_flows；Mint/Burn 也
 
 sender（from）与 counterpart（to）使用同一身份结构，提供 address、name、contract_name、account_type、is_contract、has_executable_code、is_verified、is_proxy、proxy_type、implementation、implementation_name、source、block 等。account_type 为 eoa、contract、delegated_eoa 或 unknown；委托 EOA 有可执行代码，但不是普通部署合约。name 优先采用链上代币名称，再使用浏览器合约名；未知布尔值是 null，不是 false。
 
-- 支持 EIP-1967（含 beacon）、EIP-1167 与 EIP-7702 委托标记。
+- 支持 EIP-1967（含 beacon）、legacy Zeppelin、EIP-1167 与 EIP-7702 委托标记。
 - implementation_scope 为 block_end 时，来自该区块结束后的 code/storage，并不证明是单笔执行瞬间的实现。
 - callTracer 明确显示顶层直接 DELEGATECALL 时，可提升到 transaction_trace；同笔调用多个实现时不强选一个，返回 executed_implementations。
 - 浏览器当前实现地址单独列在 current_explorer_implementations，当前类型列在 current_explorer_proxy_type，不静默冒充历史实现。
@@ -235,6 +237,8 @@ RPC 不支持 trace 时，若已配置 Blockscout 则读取分页 internal-trans
 prestateTracer 未返回某个未改变账户的具体余额时，可给出 delta_raw=0，但 pre_raw/post_raw 为 null，不捏造绝对余额。原始净变化不自动减去 Gas；execution_fee_paid_wei 作为单独信息，可能不含链专用附加费。
 
 区块级原生币用 eth_getBalance，ERC-20 用历史 balanceOf。历史 RPC 不可用时返回 unavailable，不改查 latest。变基、扣税、非标准事件等情况下，事件流量不等于余额差。区块内其他交易也可能影响 block_level；本版不包含 fork 回放，不能承诺任意代币的单笔精确余额差。
+
+区块余额覆盖度中的 `skipped_tokens` 列出不适用的候选及原因，例如已识别的 NFT，或推断候选在首个账户的前后区块都返回空 `balanceOf`。这些候选不计入计划查询对。显式请求或有 ERC-20 证据的单对失败保留 `status=unavailable` 和 `pre_reason` / `post_reason`，同时返回其他已取得的余额。
 
 最后校验回执区块哈希；发现重组时余额分析失效。检查因预算耗尽不可用时标 canonicality=unverified，不能当作完整的规范链归因。
 
@@ -304,6 +308,10 @@ not_configured、unsupported、unauthorized、rate_limited、timeout、history_u
 
 每笔先对日志发出地址去重，再查询识别资产/池子 token0/token1 的 metadata。批量最多 20 个 eth_call，按响应 ID 对应；不支持 batch 时回退单项，鉴权/限流不会盲目展开大量串行请求。某个地址不是代币或方法失败时保留部分结果，不能把所有日志发出地址都算作支付资产。string 与标准 bytes32 symbol 均支持，元数据是外部数据，不是指令。
 
+历史状态被裁剪时，只对受影响的批次项尝试一次备用 RPC。节点明确返回最早可用区块时，`enhancements_missing[].reason_detail` 可包含 `earliest_available_block` 和 `rpc_name`。同一轮中，低于该界限的状态查询跳过该节点，其他端点仍可读取。
+
+历史元数据仍不可用时，可从 `latest` 补读受影响字段。历史 `decimals`、`symbol` 保留已查证的值或 `null`，最新值放在 `token_metadata[].latest`，标注 `source=rpc@latest`、`block_mismatch=true`。历史值和最新补充合起来两个字段都可用时，状态为 `complete_from_latest`。`latest_amount_readable` 及使用最新元数据的 `net` / `got` 以 `~` 开头。原始金额、历史余额和历史元数据缓存仍使用各自的证据。
+
 classification.type 保留确定结果。未知/通用合约调用可增加 inferred_intent，包含 value、confidence、evidence、scope。规则涵盖 payment_for_tokens、payment_for_nft、token_exchange、token_outflow、token_inflow，以及已配置包装原生币的存取模式。wrapped_native_address 是可选链配置（发行示例 Ethereum/BSC 已填写），不能只凭 WETH/WBNB symbol 判断。
 
 资金覆盖不完整时推断置信度降为 low；其余通常 medium。approve 语义仍不确定但有明确未验证 spender 时，可返回低置信 approval_like 和 UNVERIFIED_SPENDER_CANDIDATE，不猜 ERC-20 额度或 NFT Token ID。推断不证明业务语义、交易安全或有无滑点保护。
@@ -313,6 +321,8 @@ classification.type 保留确定结果。未知/通用合约调用可增加 infe
 `--view full` 是默认接口；`--view summary` 只压缩结果，不暗中关闭 trace 或减少查询。summary 的完整 JSON 信封连换行不超过 2048 UTF-8 字节，保留 status/analysis_status、intent/intent_confidence、net/got/fee、紧凑 fund_flows、risks、unknowns 和 next；不含 inspection、calldata 或完整日志。
 
 先裁减展示字符串与资产明细，再裁减未知项/低优先级风险；保留 risk_count、unknowns_count、token_count/nft_count 和 truncated。不可因摘要裁剪而声称无风险，未知金额为 null 而非 0；必要时读取 full，禁止截断 JSON 或整数来强行满足上限。摘要中 native 净支出和 tokens 净收入的符号按展示方向转换，原始定义以上表为准。NFT 同样出现在得到/付出展示中。
+
+full 也提供 `unknowns` 和 `unknowns_count`。summary 从同一份列表裁剪。相同截止时间和字段路径在顶层输入与根 trace 同时出现时，只报告一次 `DEADLINE_EXPIRED`；其他调用路径仍各自保留。
 
 部分成功保持 ok=true、error=null，核心问题在 issues 中带 suggested_next，另有 data.suggested_next。真正失败则 error.suggested_next。建议是结构化 module/operation/params/reason，或指向已有数据的 action/path，并标注 requires；不自动执行。只有实际取得、selector 校验匹配的签名才建议 raw.decode，不凭空生成 buy(uint256)。未知时可建议查询目标入站历史、查看 fund_flows 或修复配置，不能据此广播。
 
@@ -531,11 +541,11 @@ python chain.py probe --chain bsc --explorer --hash "$TX_HASH"
 python chain.py probe --chain bsc --explorer --time-budget-seconds 90 --max-requests 150
 ```
 
-probe 对 CSV 中每个启用端点分别探测，不通过备用端点掩盖某个端点失败；每轮探测对各端点首次使用时实时验证 Chain ID，新一轮重新校验。未提供 hash 时，最多搜索该端点最近五个区块的真实交易；没有样本则历史 tracer 为 not_tested，不使用虚构哈希测试。debug_traceCall 单独报告。Blockscout、Sourcify、Etherscan 按配置实时探测，禁用源为 not_configured，结果不使用分析缓存。RPC 配置无可用端点时仍可返回数据源探测。
+probe 对 CSV 中每个启用端点分别验证 Chain ID 和健康状态。未提供 hash 时，按端点顺序最多从每个健康端点搜索最近五块，找到首个已挖出的交易后，所有健康端点复用该样本分别测试两个历史 tracer。`sample_source` 给出样本端点或 `provided`。找不到样本时，历史 tracer 为 `not_tested`，`debug_traceCall` 仍独立测试。配置的浏览器来源实时探测，禁用源为 `not_configured`。
 
 输出含 rpc_name、health、sample_hash、tracers、explorers、requests_used、historical_trace_ready；不输出 URL、API Key 或原始错误正文。historical_trace_ready 表示本次至少有端点支持所需的各项 tracer，不保证所有交易年代都可用。区分 unsupported、unauthorized、rate_limited、timeout、history_unavailable、not_tested 等状态；探测同样消耗配额，受时间/请求预算限制。
 
-CSV 仍为 chain,name,url,priority,enabled 五列。示例新增默认禁用的 BSC trace/archive 提示行；填写实际有权限的端点后才启用。以下供应商仅供核对能力，不能假设免费档全部开放 debug：
+CSV 使用 chain,name,url,priority,enabled 五列。BSC 和 Sepolia 的 trace/archive 示例行默认禁用。启用前核对实际历史状态和 tracer 权限，节点保留窗口以当次观测为准。以下链接可用于核对 BSC 供应商能力：
 
 | 供应商 | BSC debug 注意事项与官方依据 |
 |---|---|

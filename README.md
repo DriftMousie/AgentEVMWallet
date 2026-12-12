@@ -1,5 +1,7 @@
 # Agent EVM Wallet
 
+**简体中文** · [English](README.en.md)
+
 让你的 Agent 使用本地自托管钱包，完成多链余额查询、转账、授权、合约交互、NFT 操作和交易解析。
 
 ## 1. 交给 Agent 接入
@@ -61,6 +63,8 @@
 支持常见 V2 swap 的路径金额绑定，以及 V2/V3 池子的 Swap、Mint/Burn 等事件；会区分“至少输出”和实际成交。可直接告诉 Agent：“分析这笔 swap 的输入、最低输出和池子事件”。
 
 标准分析的 `complete` 表示核心输入与事件已解析；可选能力缺失另列 `enhancements_missing`。需要严格完整追踪时，让 Agent 使用 `--require-trace`。
+
+历史节点裁剪了状态时，分析会保留原始金额，并尽力报告可用区块下限。金额前的 `~` 表示展示使用了最新元数据。 [交易分析参考](skills/evm-wallet/references/analysis.md)
 
 有疑问或建议可以添加我的联系方式
 微信：Firefly_bit

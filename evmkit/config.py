@@ -156,7 +156,7 @@ class Config:
             message = f"Wallet '{ident}' is watch-only and cannot sign; configure wallets.{ident}.key_env in {self.path} and its private-key variable in {self.env_path}"
             if key_env:
                 message += f" (required variable: {key_env}; process environment takes precedence)"
-            raise ToolError("WALLET_ERROR", message, data=details)
+            raise ToolError("WATCH_ONLY_WALLET", message, data=details)
         return {"id": ident, "label": item.get("label", ident), "address": acct.address if acct else configured,
                 "account": acct, "watch_only": acct is None}
 

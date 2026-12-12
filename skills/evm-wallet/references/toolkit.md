@@ -1,5 +1,7 @@
 # 工具包技术参考（供 Agent 按需读取）
 
+**简体中文** · [English](toolkit.en.md)
+
 本文中的命令和文件路径均相对用户提供的工具包根目录，不是本参考文档或 Skill 的安装目录。先定位工具包，再执行命令。
 
 面向 Hermes Agent 的本地 EOA 钱包工具包。13 个 Python 文件可独立运行，公共实现位于 `evmkit/`。默认只预览，显式 `--execute` 才签名或广播。
@@ -40,7 +42,7 @@ TOML 的 `[rpc] csv_file = "rpc.csv"` 指定 CSV 路径，相对路径以 TOML �
 
 当前锁文件根据本机 Python 3.12/macOS 测试环境生成，包含 `eth-abi==6.0.0b1`，不绑定环境名称。这是已有环境的预发布版本；升级、换成稳定版本或迁移到其他平台后需重新运行测试。`requirements.txt` 固定直接依赖，`requirements.lock.txt` 固定运行时依赖闭包。
 
-钱包选择支持 `id` 或唯一 `label`。观察钱包可以查询和预览，不能签名。所有写操作都必须明确指定钱包和链。
+钱包选择支持 `id` 或唯一 `label`。观察钱包可以查询和预览。使用观察钱包显式执行时，工具在读 RPC、模拟或估费之前返回 `WATCH_ONLY_WALLET`。所有写操作都必须明确指定钱包和链。
 
 ### 重复签名钱包检测
 
@@ -72,7 +74,7 @@ TOML 的 `[rpc] csv_file = "rpc.csv"` 指定 CSV 路径，相对路径以 TOML �
 | `wallet.py` | `list`、`validate`、`balance`、`balances` |
 | `token.py` | `info`、`convert` |
 | `transaction.py` | `inspect`、`status`、`nonce`、`gas`、`wait`、`decode`、`analyze`、`plan`、`export-template`、`accelerate`、`cancel`、`replay` |
-| `contract.py` | `functions`、`encode`、`decode`、`call`、`write`、`selector`、`introspect`、`diagnose` |
+| `contract.py` | `functions`、`encode`、`decode`、`call`、`write`、`selector`、`introspect`、`diagnose`、`math`、`storage` |
 | `transfer.py` | `native`、`erc20` |
 | `approve.py` | `allowance`、`set`、`revoke` |
 | `nft.py` | `info`、`balance-batch`、`transfer`、`transfer-batch`、`approve`、`revoke`、`mint` |
@@ -126,6 +128,8 @@ python nft.py mint --chain base --wallet trading \
 # 事件默认读已达到配置确认数的区块，不自动访问 metadata URI
 python events.py read --chain base --contract 0x0000000000000000000000000000000000000001 \
   --from-block 100 --to-block 200 --chunk-size 100
+python events.py read --chain base --contract "$ERC20" --from-block 100 --to-block 200 \
+  --event 'Transfer(address,address,uint256)'
 
 # 消息和结构化数据签名也默认只预览
 python signing.py message --wallet trading --message 'hello'
@@ -133,6 +137,8 @@ python signing.py typed --chain base --wallet trading --typed-data examples/type
 ```
 
 上例地址均为占位地址，合约操作需要换成实际合约地址。
+
+`approve allowance --owner` 是 `--address` 的 CLI 别名。`events read --event` 接受完整规范事件签名，按签名生成 topic0，`--signature` 是其 CLI 别名。需要 indexed 参数或 OR 过滤时改用 `--topics`。JSON/Python 使用 `address` 和 `event` 字段。`nft info` 默认 `721`，查询 `1155` 时须给 `--standard 1155 --token-id`。事件与地址历史在原始时间字段外还返回 `timestamp_iso`（UTC）和 `timestamp_epoch`（十进制秒字符串），缺失或无效时为 `null`。
 
 `wallets` 可以是 JSON 数组，也可以是逗号分隔字符串，首尾空格会清理。包含逗号的标签使用 JSON 数组；空条目如 `trading,,treasury` 会报错。CLI 中 `--wallets`/`--wallet` 只指定一次，不能混用覆盖。JSON/Python 接口使用规范字段 `wallets`，例如 `{"chain":"base","wallets":"trading,treasury"}`；`tokens` 等其他数组参数仍使用 JSON 数组。
 
@@ -307,6 +313,8 @@ receipt.status 在 JSON 中沿用原始整数的字符串表示 "0"/"1"。broadc
 
 广播确认失败的 suggested_next 包含 transaction.wait 的 chain/hash；先按此查询。发送只尝试一次，确认查询不会自动重播。RPC_REQUEST_REJECTED 是读请求被拒绝，不等于合约执行失败。旧 CALL_REVERTED 在发送预检迁移为 SIMULATION_REVERTED，旧 TRANSACTION_FAILED 迁移为 EXECUTION_REVERTED；底层只读 EVM 调用仍可返回 CALL_REVERTED。
 
+节点以已识别的余额不足错误拒绝模拟或估费时，返回 `INSUFFICIENT_BALANCE`，`rpc_error_kind=insufficient_funds`，以及可用的 RPC 错误码。节点原始文案不会出现在结果里。
+
 wait/confirmations 参数在签名前校验。transaction.wait 统一返回 data.hash/status/receipt；除 status 改为生命周期名称外，原回执的其他顶层字段保留一个兼容版本，原数字状态读取 data.receipt.status。已取得但未满足确认要求、重组或暂时不可重查的回执仍保留，并标注 canonicality/confirmations，不能直接当作最终结果。
 
 本地签名记录必须先持久化才能广播；广播后 JOURNAL_UPDATE_FAILED 作为 data.warnings 保留，已确认成功仍 ok=true。后续本地处理意外失败时可返回 POST_CONFIRMATION_PROCESSING_FAILED，但保留 confirmed 与 hash。批量允许继续时，同链同钱包确认结果未知仍阻止后续写入。
@@ -344,11 +352,11 @@ python batch.py run --file examples/batch.json --execute
 
 发布目录仅包含运行代码、配置模板、用法示例和 Agent 文档，不附带开发测试代码、夹具或测试指南。
 
-`chain probe` 是有预算的只读实时探测，不缓存可用性，不签名、不广播、不加载私钥；即使没有启用的 RPC 也可探测已配置的数据源。CSV 仍严格使用五列；`bsc` 的 trace/archive 提示行默认禁用，须填写自己有权限的 URL 后才启用。历史分析需要 `debug_traceTransaction` 的两个 tracer，`debug_traceCall` 只用于独立模拟探测。不要假设公共 RPC 或供应商免费档支持 debug；套餐、配额、归档范围见 [自动分析参考](analysis.md)。
+`chain probe` 是有预算的只读实时探测，不缓存可用性，不签名、不广播、不加载私钥；即使没有启用的 RPC 也可探测已配置的数据源。CSV 使用五列，BSC 和 Sepolia 的 trace/archive 示例行默认禁用。历史分析需要 `debug_traceTransaction` 的两个 tracer，`debug_traceCall` 只用于独立模拟探测。套餐、配额、归档范围见 [自动分析参考](analysis.md)。
 
 地址历史使用已配置 Blockscout/Etherscan 普通交易 API；BSC 的历史权限可能与 ABI 查询权限不同，需要核对供应商计划，不提供无限 RPC 扫块。没有配置时返回 SOURCE_UNCONFIGURED，不把它当作无历史。
 
-当前不含 MCP、智能账户写入、部署、资产/授权全量索引、桥、市场、调度和任务恢复；只读内部调用分析属于可选增强能力。完整设计记录见 [plan.MD](../../../plan.MD)。
+当前不含 MCP、智能账户写入、部署、资产/授权全量索引、桥、市场、调度和任务恢复；只读内部调用分析属于可选增强能力。
 
 
 ## 候选接管与错误解释
@@ -366,7 +374,7 @@ python transaction.py plan --chain sepolia --hash "$TX_HASH" --wallet trading --
 
 `contract.write` 和 `transaction.plan` 预检明确回退时可换一个已启用的不同 RPC 重试预检一次。成功后 `simulation.revert_consensus` 为 `false`，余额和 pending nonce 从通过预检的备用节点读取，若已授权执行也由该节点广播一次。两次明确回退时 `revert_consensus=true`，`revert_payload_agreement` 记录两份回退字节是否一致。备用节点无法完成时返回 `SIMULATION_INCONCLUSIVE` 与原始证据。执行前仍检查前置交易回执和预览结果。
 
-所有子命令的 `--describe` 都返回 `accepted_fields`。任何接受 `--args` 的操作都可以用互斥的 `--args-file ./args.json`，支持 CLI、输入 JSON 和 Python `args_file`。文件需为 UTF-8 JSON 数组。`contract.write` 预检读取实时 latest/pending 状态，参数列表没有 `no_cache`。
+所有子命令的 `--describe` 都返回 `accepted_fields` 和无条件必填的 `required_fields`。缺少明确字段时，`INVALID_INPUT` 会给出参数名和 `data.missing_fields`。安全格式的未知 CLI 选项会显示名称，取值不会回显。任何接受 `--args` 的操作都可以用互斥的 `--args-file ./args.json`，支持 CLI、输入 JSON 和 Python `args_file`。文件需为 UTF-8 JSON 数组。`contract.write` 预检读取实时 latest/pending 状态，参数列表没有 `no_cache`。
 
 
 ## 按地址发现 ABI 与合约诊断
@@ -411,4 +419,4 @@ python contract.py storage --chain sepolia --contract "$POOL_MANAGER" --block "$
 
 写入命令使用 `--execute --wait` 会按链配置等待确认。显式 `--confirmations 1` 等待一次确认。默认发送后立即返回 `broadcast_unconfirmed`，按 `data.suggested_next` 中的 chain/hash 查询原交易，再读取余额或发送依赖交易。
 
-`transaction.plan` 支持仅给链和 hash 提取模板，或用 `--address` / `--wallet` 指定一个发送者模拟。诊断返回 `DEPENDENCY_MISSING` 时按提示在当前 Python 安装依赖。意外错误可能附 `exception_type` 与仓库内的 `exception_at`，供定位问题。
+`transaction.plan` 支持仅给链和 hash 提取模板，或用 `--address` / `--wallet` 指定一个发送者模拟。诊断返回 `DEPENDENCY_MISSING` 时按提示在当前 Python 安装依赖。意外错误可能附 `exception_type`。设置环境变量 `HERMES_DEBUG=1` 可额外查看仓库内的 `exception_at`。

@@ -6,7 +6,7 @@ import re
 from functools import lru_cache
 from .abi import canonical, decode_call, selector as function_selector
 from .analysis import settings
-from .common import ToolError,address,hexdata,require,txhash,uint
+from .common import ToolError,address,hexdata,require,timestamp_fields,txhash,uint
 from .explorers import Sources
 from .network import Budget
 from .standards import entries
@@ -61,8 +61,9 @@ def normalize(row, provider):
     to_info=row.get("to")
     reported = row.get("method") or row.get("functionName")
     reported = str(reported)[:160] if reported else None
+    timestamp = row.get("timestamp", row.get("timeStamp"))
     return {"hash":txhash(row["hash"]),"block_number":str(row.get("block_number",row.get("blockNumber",""))),
-            "timestamp":row.get("timestamp",row.get("timeStamp")),"from":source,"to":destination,
+            "timestamp": timestamp, **timestamp_fields(timestamp), "from":source,"to":destination,
             "value_wei":str(uint(row.get("value","0"))),"selector":raw[:10] if raw and len(raw)>=10 else None,
             "data_bytes":(len(raw)-2)//2 if raw is not None else None,"status":status or "unknown",
             "target_is_contract":to_info.get("is_contract") if isinstance(to_info,dict) else None,

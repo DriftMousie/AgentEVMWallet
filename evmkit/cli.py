@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 
 from .common import ToolError, jsonable, result, require, wallet_selectors
 from .config import Config
-from .operations import OPS, Toolkit
+from .operations import OPS, Toolkit, validate_parameters
 from .error_details import diagnostic_error
 
 JSON_FIELDS = {"args", "items", "tokens", "wallets", "addresses", "token_ids", "quantities", "topics", "output_types", "override", "field_map","functions"}
@@ -69,6 +70,8 @@ def main(module, argv=None):
                 kwargs["help"] = "JSON object" if field in ("override","field_map") else "JSON array"
             elif field == "args_file":
                 kwargs["help"] = "UTF-8 JSON array file; mutually exclusive with --args"
+            elif (module, name, field) == ("nft", "info", "standard"):
+                kwargs["help"] = "NFT standard, default 721. Specify 1155 with --token-id for ERC-1155."
             elif field == "set":
                 kwargs.update(action="append", metavar="INDEX[:TYPE]=VALUE", help="Set a whole calldata word; repeat for multiple edits")
             elif field=="type" and module=="raw" and name=="patch":kwargs["choices"]=["address","uint256","bytes32"]
@@ -89,9 +92,21 @@ def main(module, argv=None):
                 kwargs["help"] = "Broadcast the transaction. Add --wait to obtain a confirmed receipt (chain default, or --confirmations 1)."
             if field == "wait":
                 kwargs["help"] = "Wait for confirmation. Without this flag a successful broadcast returns broadcast_unconfirmed."
-            sub.add_argument("--" + field.replace("_", "-"), **kwargs)
+            flags = ["--" + field.replace("_", "-")]
+            if (module, name, field) == ("approve", "allowance", "address"):
+                flags.append("--owner")
+            if (module, name, field) == ("events", "read", "event"):
+                flags.append("--signature")
+                kwargs["help"] = "Canonical event signature for topic0, mutually exclusive with --topics"
+            sub.add_argument(*flags, **kwargs)
     try:
-        opts = vars(parser.parse_args(argv))
+        parsed, extras = parser.parse_known_args(argv)
+        if extras:
+            flag = extras[0].split("=", 1)[0]
+            if len(flag) <= 40 and re.fullmatch(r"--[a-z]+(?:-[a-z]+)*", flag):
+                raise ParseError(f"Unknown option: {flag}. Use --help for accepted options.")
+            raise ParseError("Invalid CLI arguments; use --help")
+        opts = vars(parsed)
         operation = opts.pop("operation")
         if opts.pop("describe",False):
             from .describe import describe
@@ -117,7 +132,7 @@ def main(module, argv=None):
         require(operation is not None, "Provide a subcommand or --input-json")
         require(isinstance(opts, dict), "params must be an object")
         if module=="contract" and operation=="selector":
-            require(isinstance(opts,dict) and set(opts)=={"signature"},"selector requires only signature")
+            validate_parameters(module, operation, opts)
             from .abi import selector
             print(json.dumps(result('contract.selector',{'signature':opts['signature'],'selector':selector(opts['signature'])}),separators=(',',':')))
             return 0

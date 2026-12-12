@@ -17,7 +17,7 @@ CAPABILITIES = {"CALL_TRACE": "internal_calls", "INTERNAL_CALLS": "internal_call
                 "BLOCK_PRE_BALANCE": "block_balances", "BLOCK_POST_BALANCE": "block_balances",
                 "BALANCE_ADDRESSES_TRUNCATED": "block_balances", "BALANCE_TOKENS_TRUNCATED": "block_balances",
                 "BLOCK_BALANCES": "block_balances", "POOL_ASSETS": "pool_assets", "ROUTE_AMOUNTS": "route_amounts",
-                "TOKEN_METADATA":"token_metadata"}
+                "TOKEN_METADATA":"token_metadata", "TOKEN_METADATA_LATEST":"token_metadata"}
 SPECIAL_REASONS = {"TOKEN_METADATA_PARTIAL": "incomplete", "CALL_TRACE_TRUNCATED": "truncated",
                    "BALANCE_ADDRESSES_TRUNCATED": "truncated", "BALANCE_TOKENS_TRUNCATED": "truncated",
                    "CACHE_UNAVAILABLE": "unavailable"}
@@ -45,5 +45,7 @@ def combine(*groups):
     records = {}
     for group in groups:
         for record in group:
-            records[(record["capability"], record["source"], record["reason"])] = record
+            key = (record["capability"], record["source"], record["reason"])
+            if key not in records or "reason_detail" in record:
+                records[key] = record
     return list(records.values())

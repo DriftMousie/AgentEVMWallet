@@ -102,7 +102,15 @@ def transaction_conclusion(original, default_status="partial"):
         target.append(_quantity(-int(native["net_wei"]),native["decimals"],native.get("symbol")))
     for row in tokens:
         value=int(row["net"])
-        if value: (got if value>0 else net).append(_quantity(value,row.get("decimals"),row.get("symbol"),row["address"]))
+        if not value:
+            continue
+        decimals, symbol = row.get("decimals"), row.get("symbol")
+        latest = row.get("latest_metadata", {})
+        display_decimals = latest.get("decimals") if decimals is None else decimals
+        display_symbol = (latest.get("symbol") or symbol) if symbol in (None, "?") else symbol
+        approximate = display_decimals != decimals or display_symbol != symbol
+        display = _quantity(value, display_decimals, display_symbol, row["address"])
+        (got if value>0 else net).append(("~" if approximate else "") + display)
     for row in nfts:
         value=int(row["net"])
         if value: (got if value>0 else net).append(("+" if value>0 else "-")+str(abs(value))+" NFT #"+row["token_id"]+" @"+row["address"])
@@ -114,6 +122,20 @@ def transaction_conclusion(original, default_status="partial"):
           "fee":_quantity(native["fee_wei"],native["decimals"],native.get("symbol")) if native.get("fee_wei") is not None else None}
 
 
+def analysis_unknowns(original, warnings=()):
+    native=original.get("fund_flows",{}).get("native",{})
+    decoded=original.get("input_decode",{})
+    unknowns=[]
+    if native.get("status")=="partial": unknowns.append("native_flow:"+native.get("reconciliation","incomplete"))
+    if decoded.get("status") not in (None,"decoded","empty","onchain_message","data_only"):
+        unknowns.append("function_selector_"+str(decoded.get("selector") or "unknown"))
+    custom=sum(e.get("decoded",{}).get("status")!="decoded" for e in original.get("decoded_events",[]))
+    if custom: unknowns.append(str(custom)+" unresolved events")
+    unknowns.extend(str(w) for w in [*original.get("warnings", []), *warnings])
+    unknowns.extend(e["capability"]+":"+e["reason"] for e in original.get("enhancements_missing",[]))
+    return list(dict.fromkeys(unknowns))
+
+
 def summary_envelope(response):
     """Bound the complete serialized CLI envelope, including its trailing newline."""
     original=response.get("data") or {}
@@ -122,15 +144,7 @@ def summary_envelope(response):
     native=flows.get("native",{})
     tokens=flows.get("tokens",[]);nfts=flows.get("nfts",[])
     refunds=flows.get("refunds",[])
-    decoded=original.get("input_decode",{})
-    unknowns=[]
-    if native.get("status")=="partial": unknowns.append("native_flow:"+native.get("reconciliation","incomplete"))
-    if decoded.get("status") not in (None,"decoded","empty","onchain_message","data_only"):
-        unknowns.append("function_selector_"+str(decoded.get("selector") or "unknown"))
-    custom=sum(e.get("decoded",{}).get("status")!="decoded" for e in original.get("decoded_events",[]))
-    if custom: unknowns.append(str(custom)+" unresolved events")
-    unknowns.extend(dict.fromkeys(str(w) for w in original.get("warnings",[])+response.get("warnings",[])))
-    unknowns.extend(dict.fromkeys(e["capability"]+":"+e["reason"] for e in original.get("enhancements_missing",[])))
+    unknowns=list(original["unknowns"]) if "unknowns" in original else analysis_unknowns(original, response.get("warnings", []))
     risks=sorted(original.get("risks",[]),key=lambda r:{"critical":0,"high":1,"warning":2,"medium":3,"info":4}.get(r.get("severity"),5))
     conclusion = {key: original[key] for key in ("status", "intent", "intent_confidence", "net", "got", "fee")
                   if key in original}
@@ -147,6 +161,8 @@ def summary_envelope(response):
           "risks":[{"code":r["code"],"severity":r.get("severity")} for r in risks],"unknowns":unknowns,
           "next":"Inspect full fund_flows, risks and unknowns before reusing calldata", "truncated":False,
           "cached":original.get("cached",False),"analyzed_at":original.get("analyzed_at")}
+    if "missing_fields" in original:
+        body["missing_fields"] = original["missing_fields"]
     error=response.get("error")
     if error: error={k:error.get(k) for k in ("code","message","retryable")}
     out={**response,"wallet":None,"data":body,"warnings":[],"error":error}

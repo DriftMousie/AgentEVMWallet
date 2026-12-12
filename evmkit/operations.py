@@ -11,7 +11,7 @@ from eth_account.messages import encode_defunct, encode_typed_data
 from web3 import Web3
 
 from .abi import ERC20, NFT, canonical, coerce, decode_call, decode_revert, encode_call, load_abi, read_abi, resolve, signature_parts
-from .common import ToolError, address, formatted, hexdata, jsonable, read_json, require, result, txhash, uint, units, wallet_selectors
+from .common import ToolError, address, formatted, hexdata, jsonable, read_json, require, result, timestamp_fields, txhash, uint, units, wallet_selectors
 from .engine import Engine, Journal, fees, fee_summary, wait_receipt
 from .rpc import RPC
 from .error_details import check_dependencies, diagnostic_error
@@ -59,7 +59,7 @@ OPS = {
             "approve": BASE | WRITE | {"contract", "operator", "token_id", "all", "approved"},
             "revoke": BASE | WRITE | {"contract", "operator", "token_id", "all"},
             "mint": BASE | WRITE | {"contract", "abi", "function", "signature", "args", "value_wei"}},
-    "events": {"read": {"chain", "contract", "from_block", "to_block", "topics", "abi", "chunk_size", "include_unconfirmed"} | ANALYSIS},
+    "events": {"read": {"chain", "contract", "from_block", "to_block", "topics", "event", "abi", "chunk_size", "include_unconfirmed"} | ANALYSIS},
     "raw": {"encode": {"signature", "args"}, "decode": {"data", "signature", "abi", "output_types"},
             "patch":{"chain","wallet","address","to","data","word","type","value","value_wei","verify","from_trace","frame","set","abi"},
             "call": BASE | {"to", "data", "signature", "args", "value_wei", "address", "block", "output_types", "template"},
@@ -77,6 +77,90 @@ for operations in OPS.values():
     for fields in operations.values():
         if "args" in fields:
             fields.add("args_file")
+
+
+REQUIRED_FIELDS = {
+    "wallet": {"validate": {"address"}},
+    "token": {"info": {"token"}, "convert": {"decimals"}},
+    "transaction": {op: {"hash"} for op in ("inspect", "status", "wait", "decode", "analyze", "plan",
+                                            "export-template", "accelerate", "cancel", "replay")},
+    "contract": {"encode": {"function"}, "selector": {"signature"}, "introspect": {"address"},
+                 "diagnose": {"address"}, "math": {"formula"}, "storage": {"contract"},
+                 "decode": {"abi", "data"}, "call": {"contract", "function"},
+                 "write": {"contract", "abi", "function"}},
+    "transfer": {"native": {"to"}, "erc20": {"to", "token"}},
+    "approve": {op: {"token", "spender"} for op in OPS["approve"]},
+    "nft": {"info": {"contract"}, "balance-batch": {"contract", "addresses", "token_ids"},
+            "transfer": {"contract", "standard", "to", "token_id"},
+            "transfer-batch": {"contract", "to", "token_ids", "quantities"},
+            "approve": {"contract", "operator"}, "revoke": {"contract"}, "mint": {"contract"}},
+    "events": {"read": {"contract", "from_block"}},
+    "raw": {"encode": {"signature"}, "decode": {"data"}, "patch": {"verify"}, "template": {"template"},
+            "reencode": {"template"}},
+    "signing": {"message": {"message"}, "typed": {"typed_data"}, "verify-message": {"message", "signature"},
+                "verify-typed": {"typed_data", "signature"}},
+    "address": {op: {"address"} for op in OPS["address"]},
+}
+OPTIONAL_CHAIN = {("contract", "math"), ("contract", "encode"), ("contract", "functions"), ("signing", "typed")}
+OWNER_REQUIRED = {("wallet", "balance"), ("transaction", "nonce"), ("approve", "allowance"),
+                  ("nft", "info"), ("raw", "patch")}
+
+
+def required_fields(module, operation):
+    accepted = OPS[module][operation]
+    fields = set(REQUIRED_FIELDS.get(module, {}).get(operation, ()))
+    if "chain" in accepted and (module, operation) not in OPTIONAL_CHAIN:
+        fields.add("chain")
+    if {"execute", "wallet"} <= accepted:
+        fields.add("wallet")
+    return sorted(fields)
+
+
+def missing_fields(*fields):
+    names = ", ".join("--" + field.replace("_", "-") for field in fields)
+    return ToolError("INVALID_INPUT", f"Missing required parameter(s): {names}", data={"missing_fields": list(fields)})
+
+
+def validate_parameters(module, operation, params):
+    require(isinstance(module, str) and isinstance(operation, str) and operation in OPS.get(module, {}),
+            "Unknown operation")
+    require(isinstance(params, dict), "params must be an object")
+    require(not (set(params) - OPS[module][operation]), "Unknown operation parameters")
+    fields = [field for field in required_fields(module, operation)
+              if params.get(field) is None or (field != "message" and params[field] == "")]
+    if fields:
+        raise missing_fields(*fields)
+    key = (module, operation)
+    if key in OWNER_REQUIRED:
+        require(bool(params.get("wallet")) != bool(params.get("address")), "Provide either --wallet or --address")
+    if key == ("nft", "info") and params.get("standard") == "1155" and params.get("token_id") is None:
+        raise missing_fields("token_id")
+    if key in {("nft", "approve"), ("nft", "revoke")}:
+        if params.get("all") is True and not params.get("operator"):
+            raise missing_fields("operator")
+        if params.get("all") is not True and params.get("token_id") is None:
+            raise missing_fields("token_id")
+    requires_amount = module == "transfer" or key == ("token", "convert")
+    if requires_amount or (key == ("approve", "set") and params.get("unlimited") is not True):
+        require((params.get("amount") is None) != (params.get("amount_raw") is None),
+                "Provide exactly one of --amount or --amount-raw")
+    if key in {("contract", "functions"), ("contract", "encode")} and params.get("abi") is None:
+        require(params.get("chain") and params.get("contract"), "Provide --abi or both --chain and --contract", "ABI_REQUIRED")
+    if key == ("nft", "mint") and params.get("abi") is not None and not params.get("function"):
+        raise missing_fields("function")
+    if key in {("raw", "call"), ("raw", "write")} and params.get("template") is None:
+        if not params.get("to"):
+            raise missing_fields("to")
+        require((params.get("data") is None) != (params.get("signature") is None),
+                "Provide exactly one of --data or --signature")
+    if key == ("raw", "reencode") and params.get("args") is None and params.get("args_file") is None:
+        raise ToolError("INVALID_INPUT", "Provide either --args or --args-file")
+    if key == ("raw", "patch"):
+        source = ("from_trace", "frame") if "from_trace" in params or "frame" in params else ("to", "data")
+        fields = [field for field in source if params.get(field) is None]
+        fields += [field for field in ("word", "value") if "set" not in params and params.get(field) is None]
+        if fields:
+            raise missing_fields(*fields)
 
 
 class Toolkit:
@@ -159,17 +243,20 @@ class Toolkit:
             # Pre-engine validation may fail before any nonce baseline was captured.
             payload=dict(response.get("data") or {})
             payload.update(hash=None,status="not_broadcast",broadcast_attempted=False,phase="preflight")
-            try:
-                _,rpc=self.rpc(params);sender=response["wallet"]["address"]
-                current=rpc.read(lambda w:w.eth.get_transaction_count(sender,"pending"))
-                payload["nonce_check"]={"status":"no_baseline","before":None,"after":current,"changed":None,"proves_this_transaction_was_broadcast":False}
-            except Exception:payload["nonce_check"]={"status":"unavailable","proves_this_transaction_was_broadcast":False}
+            if response["error"]["code"] != "WATCH_ONLY_WALLET":
+                try:
+                    _,rpc=self.rpc(params);sender=response["wallet"]["address"]
+                    current=rpc.read(lambda w:w.eth.get_transaction_count(sender,"pending"))
+                    payload["nonce_check"]={"status":"no_baseline","before":None,"after":current,"changed":None,"proves_this_transaction_was_broadcast":False}
+                except Exception:payload["nonce_check"]={"status":"unavailable","proves_this_transaction_was_broadcast":False}
             response["data"]=jsonable(payload)
-        from .agent_output import suggested_next,summary_envelope
+        from .agent_output import analysis_unknowns, suggested_next, summary_envelope
         if module=="transaction" and operation=="analyze" and response.get("ok"):
             from .calldata import refresh_timing, input_fields, expanded_input
             analysis = response["data"]
             refresh_timing(analysis)
+            analysis["unknowns"] = analysis_unknowns(analysis, response["warnings"])
+            analysis["unknowns_count"] = len(analysis["unknowns"])
             transaction = analysis["inspection"]["transaction"]
             include = params.get("include_inputs", False)
             now = int(time.time())
@@ -194,9 +281,7 @@ class Toolkit:
         name = f"{module}.{operation}"
         chain_id, wallet = None, None
         try:
-            require(module in OPS and operation in OPS[module], "Unknown operation")
-            require(isinstance(params, dict), "params must be an object")
-            require(not (set(params) - OPS[module][operation]), "Unknown operation parameters")
+            validate_parameters(module, operation, params)
             check_dependencies(module, operation)
             for key in ("execute", "wait", "skip_simulation", "unlimited", "zero_first", "all", "approved", "continue_on_error", "include_unconfirmed", "external", "trace", "require_trace", "explorer", "no_cache", "include_inputs", "verify","auto","no_semantics","include_source"):
                 if key in params: require(isinstance(params[key], bool), f"{key} must be boolean")
@@ -207,6 +292,8 @@ class Toolkit:
                         "Use wallet or address, not both")
             if params.get("wallet"):
                 wallet = self.config.public_wallet(self.config.wallet(params["wallet"]))
+                if params.get("execute") is True and wallet["watch_only"]:
+                    self.config.wallet(params["wallet"], signing=True)
             params = dict(params)
             if "args_file" in params:
                 require("args" not in params, "Provide either args or args_file")
@@ -230,7 +317,7 @@ class Toolkit:
                              and isinstance(exc.args[0], str)
                              and exc.args[0] in OPS.get(module, {}).get(operation, ())
                              and isinstance(params, dict) and exc.args[0] not in params)
-            error = diagnostic_error(exc, invalid_input=missing_param)
+            error = missing_fields(exc.args[0]) if missing_param else diagnostic_error(exc)
             return result(name, error.data, chain_id=chain_id, wallet=wallet,
                           warnings=self.config.warnings + self.warnings,
                           error={"code":error.code, "message":error.message, "retryable":error.retryable})
@@ -594,7 +681,7 @@ class Toolkit:
         return self.approve_set(dict(p, amount_raw="0"))
 
     def nft_info(self, p):
-        standard = p["standard"]
+        standard = p.get("standard", "721")
         require(standard in ("721", "1155"), "standard must be 721 or 1155")
         owner = self.owner(p)
         out = {"standard": standard, "address": owner}
@@ -816,6 +903,8 @@ class Toolkit:
         return out
 
     def verify(self, p, message):
+        if p.get("signature") in (None, "", "0x"):
+            raise missing_fields("signature")
         try: recovered = Account.recover_message(message, signature=hexdata(p["signature"]))
         except Exception: raise ToolError("INVALID_SIGNATURE", "Cannot recover signer") from None
         matches = recovered == address(p["address"]) if p.get("address") else None
@@ -828,8 +917,17 @@ class Toolkit:
         return self.verify(p, encode_typed_data(full_message=typed))
 
     def events_read(self, p):
-        chain, rpc = self.rpc(p)
         target = address(p["contract"])
+        topics = p.get("topics", [])
+        if p.get("event") is not None:
+            require("topics" not in p, "Provide either --event or --topics")
+            signature_parts(p["event"])
+            topics = [Web3.to_hex(Web3.keccak(text=p["event"]))]
+        require(isinstance(topics, list) and len(topics) <= 4, "topics must be an array of at most four filters")
+        for topic in topics:
+            for value in topic if isinstance(topic, list) else [topic]:
+                if value is not None: txhash(value)
+        chain, rpc = self.rpc(p)
         latest = rpc.read(lambda w: w.eth.block_number)
         safe = max(0, latest - chain["confirmations"] + 1)
         end = uint(p["to_block"]) if p.get("to_block") is not None else safe
@@ -840,11 +938,6 @@ class Toolkit:
             self.warnings.append("Recent event logs may be affected by a reorganization")
         size = uint(p.get("chunk_size", 2000))
         require(0 < size <= 10000, "chunk_size must be 1..10000")
-        topics = p.get("topics", [])
-        require(isinstance(topics, list) and len(topics) <= 4, "topics must be an array of at most four filters")
-        for topic in topics:
-            for value in topic if isinstance(topic, list) else [topic]:
-                if value is not None: txhash(value)
         logs, completed = {}, start - 1
         while start <= end:
             stop = min(start + size - 1, end)
@@ -858,7 +951,7 @@ class Toolkit:
                                 data={"completed_through": completed, "logs": list(logs.values())}) from None
             for row in rows:
                 key = (bytes(row["blockHash"]), bytes(row["transactionHash"]), row["logIndex"])
-                logs[key] = dict(row)
+                logs[key] = {**row, **timestamp_fields(row.get("blockTimestamp"))}
             completed, start = stop, stop + 1
         ordered = sorted(logs.values(), key=lambda i: (i["blockNumber"], i["transactionIndex"], i["logIndex"]))
         from .analysis import Analyzer
@@ -895,6 +988,10 @@ class Toolkit:
             require(isinstance(params, dict) and not (set(params) - OPS[module][op]), "Invalid batch params")
             require(not params.get("execute"), "Execution is controlled by the batch, not individual items")
             require(params.get("output") is None, "Batch items cannot export files")
+            try:
+                validate_parameters(module, op, params)
+            except ToolError as exc:
+                raise ToolError(exc.code, exc.message, data={"item_id": item["id"], **(exc.data or {})}) from None
         rows, stopped, uncertain, any_failed = [], False, set(), False
         for item in items:
             q = dict(item["params"])
